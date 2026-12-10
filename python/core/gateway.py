@@ -26,7 +26,7 @@ from core.logger import get_logger
 from core.profile_service import get_active_auth_path
 
 
-LOCAL_OWNER = {"id": "local", "name": "本机", "cap": 8, "websocketLimit": 32}
+LOCAL_OWNER = {"id": "local", "name": "本机", "cap": None, "websocketLimit": None}
 logger = get_logger(__name__)
 
 

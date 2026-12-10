@@ -369,6 +369,7 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
         key = self.gateway.local_key()
         self.assertEqual(prepare.call_args.args[-1], key)
         self.assertNotIn(key, str(self.store.option("localKey")))
+        self.accounts[0].cap = 9
         self.accounts[1].enabled = False
         headers = {"Authorization": "Bearer " + key}
         url = self.base + "/responses"
@@ -378,29 +379,27 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
                 await response.read()
                 return response.status
 
-        first = asyncio.create_task(post_local("hold"))
-        await asyncio.wait_for(self.started.wait(), 3)
-        second = asyncio.create_task(post_local("m"))
+        requests = [asyncio.create_task(post_local("hold")) for _ in range(10)]
         try:
             async with asyncio.timeout(3):
-                while not self.gateway.scheduler.waiting:
+                while len(self.seen) < 9 or not self.gateway.scheduler.waiting:
                     await asyncio.sleep(0.01)
             local, lan_key, _ = self.gateway.status()["keys"]
-            self.assertEqual((local["id"], local["cap"]), ("local", 8))
-            self.assertEqual((local["active"], local["waiting"], local["calls"]), (1, 1, 0))
+            self.assertEqual((local["id"], local["cap"]), ("local", None))
+            self.assertEqual((local["active"], local["waiting"], local["calls"]), (9, 1, 0))
             self.assertEqual((lan_key["active"], lan_key["waiting"], lan_key["calls"]), (0, 0, 0))
         finally:
             self.release.set()
-            results = await asyncio.wait_for(asyncio.gather(first, second), 3)
-        self.assertEqual(results, [200, 200])
+            results = await asyncio.wait_for(asyncio.gather(*requests), 3)
+        self.assertEqual(results, [200] * 10)
         self.assertEqual(self.gateway.proto.records[0]["owner"], "本机")
         self.assertEqual(self.seen[0][0], "Bearer upstream-A")
 
         restarted = Gateway(GatewayStore(self.store.directory), lambda _: self.accounts)
         try:
-            self.assertEqual(restarted.identify_local(key), {"id": "local", "name": "本机", "cap": 8, "websocketLimit": 32})
+            self.assertEqual(restarted.identify_local(key), {"id": "local", "name": "本机", "cap": None, "websocketLimit": None})
             local = restarted.status()["keys"][0]
-            self.assertEqual((local["active"], local["waiting"], local["calls"]), (0, 0, 2))
+            self.assertEqual((local["active"], local["waiting"], local["calls"]), (0, 0, 10))
         finally:
             await restarted.close()
         await self.gateway.listen(False, "127.0.0.1", 0)
@@ -446,7 +445,7 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
 
             restarted = Gateway(GatewayStore(self.store.directory), lambda _: self.accounts)
             try:
-                self.assertEqual(restarted.identify_local(current), {"id": "local", "name": "本机", "cap": 8, "websocketLimit": 32})
+                self.assertEqual(restarted.identify_local(current), {"id": "local", "name": "本机", "cap": None, "websocketLimit": None})
                 write(expired)
                 self.assertIsNone(restarted.identify_local(expired))
                 self.assertEqual(await post(local, current), 401)
@@ -495,25 +494,21 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
                 [f"WebSocket 握手拒绝 HTTP 429 key_id={owner} key_connections=12/12 total_connections=129"],
             )
 
-    async def test_local_ws_allows_32_connections_before_rejecting(self):
+    async def test_local_ws_accepts_more_than_32_connections(self):
         with patch("core.gateway.prepare_launch") as prepare:
             prepare.return_value.native_auth = False
             await self.gateway.command("prepare_launch", {})
         headers = {"Authorization": "Bearer " + self.gateway.local_key()}
         url = self.base + "/responses"
         async with AsyncExitStack() as sockets:
-            for _ in range(32):
+            for _ in range(33):
                 await sockets.enter_async_context(self.client.ws_connect(url, headers=headers))
-            with self.assertRaises(WSServerHandshakeError) as rejected:
-                await self.client.ws_connect(url, headers=headers)
-            self.assertEqual(rejected.exception.status, 429)
 
             status = self.gateway.status()
             local = status["keys"][0]
-            self.assertEqual((local["id"], local["websocketConnections"], local["websocketLimit"]), ("local", 32, 32))
-            self.assertEqual((local["active"], local["cap"]), (0, 8))
-            rejection = status["websocket"]["lastRejection"]
-            self.assertEqual((rejection["keyConnections"], rejection["keyLimit"]), (32, 32))
+            self.assertEqual((local["id"], local["websocketConnections"], local["websocketLimit"]), ("local", 33, None))
+            self.assertEqual((local["active"], local["cap"]), (0, None))
+            self.assertIsNone(status["websocket"]["lastRejection"])
 
     async def test_edit_key_updates_name_and_live_handshake_limit(self):
         key = self.keys[0]

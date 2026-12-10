@@ -832,7 +832,7 @@ class Protocol:
         counts = self.websocket_counts()
         key_count = counts[owner_id]
         key_limit = owner["websocketLimit"]
-        if key_count >= key_limit:
+        if key_limit is not None and key_count >= key_limit:
             total_count = counts.total()
             self.last_ws_rejection = {
                 "at": int(time.time()),

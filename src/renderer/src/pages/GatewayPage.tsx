@@ -6,7 +6,7 @@ import { useI18n } from "../i18n";
 
 type AccessKey = {
   id: string; name: string; cap: number | string | null; enabled: number | boolean; expires: number;
-  calls: number; active: number; waiting: number; websocketConnections?: number; websocketLimit?: number;
+  calls: number; active: number; waiting: number; websocketConnections?: number; websocketLimit?: number | null;
 };
 type Account = { id: string; name: string; cap: number; enabled: boolean; active: number; reason: string };
 type Log = {
@@ -207,11 +207,12 @@ export function GatewayPage() {
       <Table<AccessKey> size="small" rowKey="id" pagination={false} scroll={{ x: 740 }} dataSource={status?.keys || []}
         columns={[
           { title: t("名称"), dataIndex: "name", render: (v: string, row) => row.id === "local" ? t("本机") : v },
-          { title: t("WebSocket 连接"), render: (_, row) => (
-            <span className="whitespace-nowrap" title={t("占用包含正在握手的连接")}>
-              {websocket && row.websocketConnections !== undefined ? `${row.websocketConnections} / ${row.websocketLimit ?? websocket.perKeyLimit}` : "—"}
-            </span>
-          ) },
+          { title: t("WebSocket 连接"), render: (_, row) => {
+            const limit = row.websocketLimit === null ? t("不限制") : row.websocketLimit ?? websocket?.perKeyLimit;
+            return <span className="whitespace-nowrap" title={t("占用包含正在握手的连接")}>
+              {row.websocketConnections !== undefined && limit !== undefined ? `${row.websocketConnections} / ${limit}` : "—"}
+            </span>;
+          } },
           { title: t("生成并发"), render: (_, row) => {
             const value = `${row.active} / ${row.cap ?? t("不限制")}`;
             return <span className="block max-w-40 truncate" title={value}>{value}</span>;
