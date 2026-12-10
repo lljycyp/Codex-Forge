@@ -114,7 +114,9 @@ export default function App() {
   const [profiles, setProfiles] = useState<ProfileSummary[]>([]);
   const [balanced, setBalanced] = useState(() => localStorage.getItem(launchModeStorageKey) === "balanced");
   const [launchingBalanced, setLaunchingBalanced] = useState(false);
+  const [confirmMode, setConfirmMode] = useState<LaunchMode | null>(null);
   const [pendingMode, setPendingMode] = useState<LaunchMode | null>(null);
+  const [closingCodex, setClosingCodex] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshingView, setRefreshingView] = useState<ViewKey | null>(null);
   const [commandingView, setCommandingView] = useState<ViewKey | null>(null);
@@ -424,23 +426,35 @@ export default function App() {
     [runCommand, t],
   );
 
-  const switchMode = async (nextMode: LaunchMode) => {
+  const applyMode = async (nextMode: LaunchMode, quitCodex: boolean) => {
     const nextBalanced = nextMode === "balanced";
-    if (pendingMode || launchingBalanced || nextBalanced === balanced) return;
-    if (appState.runningCount > 0) {
-      message.warning(t("请退出当前 Codex，再切换启动模式"));
-      return;
-    }
+    setConfirmMode(null);
     setPendingMode(nextMode);
+    setClosingCodex(quitCodex);
     try {
+      if (quitCodex) {
+        await invokeLauncher("quit_codex_for_mode_switch");
+        setClosingCodex(false);
+      }
       await invokeLauncher(nextBalanced ? "gateway_prepare_launch" : "prepare_account_mode");
       localStorage.setItem(launchModeStorageKey, nextMode);
       setBalanced(nextBalanced);
+      message.success(t(nextBalanced ? "已切换到负载均衡" : "已切换到指定账号"));
     } catch (error) {
       message.error(t(error instanceof Error ? error.message : "操作失败"));
     } finally {
+      setClosingCodex(false);
       setPendingMode(null);
     }
+  };
+
+  const switchMode = (nextMode: LaunchMode) => {
+    if (confirmMode || pendingMode || launchingBalanced || (nextMode === "balanced") === balanced) return;
+    if (appState.runningCount > 0) {
+      setConfirmMode(nextMode);
+      return;
+    }
+    void applyMode(nextMode, false);
   };
 
   const launchBalanced = async () => {
@@ -514,12 +528,12 @@ export default function App() {
             className="forge-launch-mode"
             aria-label={t("启动模式")}
             value={balanced ? "balanced" : "account"}
-            disabled={initialLoading || launchingBalanced || pendingMode !== null}
+            disabled={initialLoading || launchingBalanced || confirmMode !== null || pendingMode !== null}
             options={[
               { label: t("指定账号"), value: "account", icon: <UserRound size={16} aria-hidden /> },
               { label: t("负载均衡"), value: "balanced", icon: <Network size={16} aria-hidden /> },
             ]}
-            onChange={(value) => void switchMode(value)}
+            onChange={switchMode}
           />
         }
       >
@@ -575,6 +589,22 @@ export default function App() {
         </Content>
       </AppLayout>
       <Modal
+        open={confirmMode !== null}
+        centered
+        title={t("退出 Codex 并切换模式？")}
+        okText={t("退出并切换")}
+        cancelText={t("取消")}
+        maskClosable={false}
+        onCancel={() => setConfirmMode(null)}
+        onOk={() => {
+          if (confirmMode) void applyMode(confirmMode, true);
+        }}
+      >
+        {confirmMode && t(confirmMode === "balanced"
+          ? "切换到负载均衡需要退出当前 Codex，正在执行的任务可能中断。"
+          : "切换到指定账号需要退出当前 Codex，正在执行的任务可能中断。")}
+      </Modal>
+      <Modal
         open={pendingMode !== null}
         centered
         width={320}
@@ -587,7 +617,9 @@ export default function App() {
             <span className="grid h-12 w-12 place-items-center rounded-full bg-brand-50 text-brand-700">
               <LoaderCircle size={24} className="motion-safe:animate-spin" aria-hidden />
             </span>
-            {pendingMode && t(pendingMode === "balanced" ? "正在配置本机网关…" : "正在复原账号设置…")}
+            {pendingMode && t(closingCodex
+              ? "正在退出 Codex…"
+              : pendingMode === "balanced" ? "正在配置本机网关…" : "正在复原账号设置…")}
           </div>
         }
       />

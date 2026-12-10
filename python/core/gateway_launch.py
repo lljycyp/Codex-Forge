@@ -154,7 +154,7 @@ def prepare_launch(url, certificate, key):
 
     config = commands.load_config()
     name = config.get("active_profile", "")
-    if commands._running_codex_count():
+    if commands._running_codex_count(strict=True):
         raise ValueError("当前 Codex 正在运行。请在方便时自行退出，再从首页启动负载均衡。")
     path = Path(commands._resolve_codex_app_source_path(config))
     if not supports_gateway(path):

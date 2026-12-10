@@ -83,6 +83,7 @@ CODEX_CLIENT_OPERATION_COMMANDS = {
     "ensure_codex_skin_sessions",
     "launch_profile",
     "prepare_account_mode",
+    "quit_codex_for_mode_switch",
     "set_codex_skin_enabled",
     "stop_profile",
 }
@@ -127,6 +128,7 @@ def invoke(command, payload=None):
         "disable_instruction_template": disable_instruction_template,
         "launch_profile": launch_profile,
         "prepare_account_mode": prepare_account_mode,
+        "quit_codex_for_mode_switch": quit_codex_for_mode_switch,
         "list_profiles": list_profiles,
         "refresh_all_profile_usage": refresh_all_profile_usage,
         "refresh_codex_source": refresh_codex_source,
@@ -662,9 +664,24 @@ def import_profile_backup(payload):
 
 
 def prepare_account_mode(_payload=None):
-    if _running_codex_count():
+    if _running_codex_count(strict=True):
         raise RuntimeError("请退出当前 Codex，再切换启动模式")
     restore_lan_client()
+
+
+def quit_codex_for_mode_switch(_payload=None):
+    processes = read_running_codex_processes(strict=True)
+    if not processes:
+        return
+    for process in processes:
+        request_process_close(process["pid"])
+
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if not read_running_codex_processes(strict=True):
+            return
+        time.sleep(0.25)
+    raise RuntimeError("等待 Codex 退出超时，请关闭 Codex 后重试")
 
 
 def launch_profile(payload):
@@ -1305,9 +1322,9 @@ def _match_saved_profile(config, active_auth, preferred="", profile_records=None
     return matching_profiles[0] if len(matching_profiles) == 1 else ""
 
 
-def _running_codex_count():
+def _running_codex_count(*, strict=False):
     """统计当前运行中的 Codex 相关进程数量。"""
-    return len(read_running_codex_processes())
+    return len(read_running_codex_processes(strict=strict))
 
 
 def _is_codex_command_available(config=None, running_processes=None):

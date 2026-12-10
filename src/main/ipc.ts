@@ -83,7 +83,8 @@ export function registerIpcHandlers(): void {
     } else if (command === "launch_profile" || command === "gateway_launch") {
       const launch = result.data.skinSession as SkinLaunch | undefined;
       if (launch) await startSkinLaunches([launch]);
-    } else if (command === "stop_profile" || (command === "set_codex_skin_enabled" && result.data.codexSkinEnabled === false)) {
+    } else if (command === "stop_profile" || command === "quit_codex_for_mode_switch" ||
+      (command === "set_codex_skin_enabled" && result.data.codexSkinEnabled === false)) {
       await stopAllCodexSkinSessions();
     } else if (command === "set_codex_skin_enabled") {
       const launches = Array.isArray(result.data.skinSessions) ? result.data.skinSessions : [];

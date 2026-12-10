@@ -66,7 +66,7 @@ export function HomePage({
   const environmentReady = attentionCount === 0;
   const heroTitle = environmentReady ? t("Codex Forge 已就绪") : t("当前工作环境存在需要处理的问题");
   const heroDescription = hasRunningInstance && balanced !== appState.balancedRunning
-    ? t("请退出当前 Codex，再切换启动模式")
+    ? t("当前 Codex 的运行模式与 Forge 所选模式不同。")
     : environmentReady
       ? t("当前工作环境可以正常使用")
       : t("请先处理环境问题后再启动 Codex");

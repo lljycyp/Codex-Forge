@@ -19,11 +19,12 @@ def read_running_codex_commands():
     )
 
 
-def read_running_codex_processes():
+def read_running_codex_processes(*, strict=False):
     """读取当前所有 Codex 客户端主进程。"""
     script = r"""
+$ErrorActionPreference = 'Stop'
 $processes = Get-CimInstance Win32_Process -Filter "Name = 'ChatGPT.exe' OR Name = 'Codex.exe'"
-@($processes | Select-Object Name, ProcessId, ExecutablePath, CommandLine) | ConvertTo-Json -Compress
+ConvertTo-Json -InputObject @($processes | Select-Object Name, ProcessId, ExecutablePath, CommandLine) -Compress
 """
     try:
         result = subprocess.run(
@@ -33,13 +34,14 @@ $processes = Get-CimInstance Win32_Process -Filter "Name = 'ChatGPT.exe' OR Name
             timeout=8,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-    except Exception:
-        return []
-    if result.returncode != 0 or not result.stdout.strip():
-        return []
-    try:
+        if result.returncode != 0:
+            raise RuntimeError("Codex process query failed")
         payload = json.loads(result.stdout)
-    except json.JSONDecodeError:
+        if not isinstance(payload, (list, dict)):
+            raise ValueError("Invalid Codex process query result")
+    except Exception as exc:
+        if strict:
+            raise RuntimeError("无法确认 Codex 运行状态，请重试") from exc
         return []
     items = payload if isinstance(payload, list) else [payload]
     candidates = [

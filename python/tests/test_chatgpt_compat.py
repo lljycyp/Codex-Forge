@@ -19,6 +19,7 @@ from bridge.commands import (
     export_profile_backup,
     ensure_codex_skin_sessions,
     invoke,
+    quit_codex_for_mode_switch,
     refresh_codex_source,
     set_codex_skin_enabled,
 )
@@ -600,6 +601,43 @@ trusted_hash = "dynamic"
         request_close.assert_called_once_with(123)
         self.assertEqual(len(run.call_args_list), 1)
         self.assertIn("/F", run.call_args_list[0].args[0])
+
+    def test_mode_switch_waits_for_all_codex_clients_to_quit(self):
+        processes = [{"pid": 123}, {"pid": 456}]
+        with (
+            patch("bridge.commands.read_running_codex_processes", side_effect=(processes, processes[1:], [])) as read,
+            patch("bridge.commands.request_process_close") as request_close,
+            patch("bridge.commands.time.sleep") as sleep,
+        ):
+            quit_codex_for_mode_switch()
+
+        self.assertEqual(request_close.call_args_list, [call(123), call(456)])
+        self.assertEqual(read.call_args_list, [call(strict=True)] * 3)
+        sleep.assert_called_once_with(0.25)
+
+    def test_mode_switch_timeout_does_not_force_close_codex(self):
+        with (
+            patch("bridge.commands.read_running_codex_processes", return_value=[{"pid": 123}]),
+            patch("bridge.commands.request_process_close") as request_close,
+            patch("bridge.commands.subprocess.run") as run,
+            patch("bridge.commands.time.monotonic", side_effect=(0, 1, 11)),
+            patch("bridge.commands.time.sleep"),
+            self.assertRaisesRegex(RuntimeError, "等待 Codex 退出超时"),
+        ):
+            quit_codex_for_mode_switch()
+
+        request_close.assert_called_once_with(123)
+        run.assert_not_called()
+
+    def test_strict_process_check_distinguishes_query_failure_from_no_clients(self):
+        with patch("core.codex_source.subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "[]"
+            self.assertEqual(read_running_codex_processes(strict=True), [])
+
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(RuntimeError, "无法确认 Codex 运行状态"):
+                read_running_codex_processes(strict=True)
 
     def test_api_key_accounts_use_non_reversible_identity_comparison(self):
         first = {"OPENAI_API_KEY": "sk-first"}
