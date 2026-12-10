@@ -446,10 +446,15 @@ export default function App() {
   const launchBalanced = async () => {
     setLaunchingBalanced(true);
     try {
-      await invokeLauncher("gateway_launch");
-      message.success(t("已通过负载均衡启动 Codex"));
+      const { quotaUnconfirmed } = await invokeLauncher<{ quotaUnconfirmed?: boolean }>("gateway_launch");
+      if (quotaUnconfirmed) {
+        message.warning(t("已启动 Codex，暂时无法确认账号额度"));
+      } else {
+        message.success(t("已通过负载均衡启动 Codex"));
+      }
     } catch (error) {
-      message.error(t(error instanceof Error ? error.message : "启动失败"));
+      const lines = error instanceof Error ? error.message.split("\n") : ["启动失败"];
+      message.error(lines.map(t).join(" "));
     } finally {
       setLaunchingBalanced(false);
     }

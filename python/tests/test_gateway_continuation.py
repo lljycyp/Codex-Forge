@@ -348,7 +348,7 @@ class ContinuationTest(unittest.IsolatedAsyncioTestCase):
                     await ws.send_json({"type": "response.cancel"})
                     self.assertEqual((await ws.receive_json())["type"], "response.cancelled")
                 self.assertIn("网关 interrupted 来源=客户端主动取消", logs.output[0])
-                self.assertEqual(self.gateway.status()["records"][0]["result"], "interrupted")
+                self.assertEqual(self.store.request_history({})["records"][0]["result"], "interrupted")
             self.assertTrue(self.upstream_sockets[0].closed)
             self.assertEqual(len(self.calls), 1)
             self.assertEqual((await self.send_turn(ws, input="next"))["type"], "response.completed")
@@ -362,10 +362,10 @@ class ContinuationTest(unittest.IsolatedAsyncioTestCase):
                 await ws.send_json({"type": "response.create", "model": "m", "input": "first"})
                 self.assertEqual((await ws.receive_json(timeout=4))["type"], "response.created")
             async with asyncio.timeout(4):
-                while not self.gateway.status()["records"]:
+                while not self.store.request_history({})["records"]:
                     await asyncio.sleep(0.01)
         self.assertIn("网关 interrupted 来源=客户端连接关闭", logs.output[0])
-        self.assertEqual(self.gateway.status()["records"][0]["result"], "interrupted")
+        self.assertEqual(self.store.request_history({})["records"][0]["result"], "interrupted")
 
     async def test_websocket_logs_upstream_transport_error(self):
         self.accounts[1].enabled = False
@@ -380,7 +380,7 @@ class ContinuationTest(unittest.IsolatedAsyncioTestCase):
             [record.getMessage() for record in logs.records],
             ["网关 interrupted 来源=上游传输异常 账号='A' 账号ID='A' 模型='m' 协议=WS 异常类型=ServerDisconnectedError"],
         )
-        self.assertEqual(self.gateway.status()["records"][0]["result"], "interrupted")
+        self.assertEqual(self.store.request_history({})["records"][0]["result"], "interrupted")
 
     async def test_websocket_reconnects_on_account_or_model_change(self):
         self.script = [message_events(str(i), ["ok"]) for i in range(3)]
@@ -442,7 +442,7 @@ class ContinuationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(cached), 4)
         self.assertEqual(cached[-1]["content"][0]["text"], expected)
         self.assertFalse(self.gateway.proto.quota_waiting)
-        row = self.gateway.status()["records"][0]
+        row = self.store.request_history({})["records"][0]
         self.assertEqual(
             (row["inputTokens"], row["cachedTokens"], row["outputTokens"], row["continuations"]),
             (70, 20, 9, 1),
@@ -472,7 +472,7 @@ class ContinuationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"), "partial done",
         )
-        self.assertEqual(self.gateway.status()["records"][0]["account"], "B")
+        self.assertEqual(self.store.request_history({})["records"][0]["account"], "B")
         self.assertEqual(self.store.list_keys()[0]["calls"], 1)
         self.assertEqual(sum(self.gateway.scheduler.active.values()), 0)
 

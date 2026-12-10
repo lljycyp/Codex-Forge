@@ -6,6 +6,7 @@ import sqlite3
 import time
 import tomllib
 from collections import Counter, defaultdict, deque
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -21,6 +22,7 @@ CHATGPT_BASE = "https://chatgpt.com/backend-api/codex"
 API_BASE = "https://api.openai.com/v1"
 PAUSE_WEEKLY_AT = 1
 SERIAL_WEEKLY_AT = 2
+LAUNCH_QUOTA_MAX_AGE = 300
 
 logger = get_logger(__name__)
 
@@ -44,6 +46,8 @@ class Account:
     weekly_checked_at: float = 0
     five_hour_remaining: float | None = None
     five_hour_checked_at: float = 0
+    weekly_reset_at: float = 0
+    five_hour_reset_at: float = 0
 
     @property
     def quota_key(self) -> str:
@@ -75,6 +79,34 @@ class Account:
         if self.five_hour_remaining is None:
             return self.weekly_checked_at
         return min(self.weekly_checked_at, self.five_hour_checked_at)
+
+    def has_recent_quota(self, now):
+        return (self.weekly_remaining is not None or self.five_hour_remaining is not None) and all(
+            checked > 0 and 0 <= now - checked < LAUNCH_QUOTA_MAX_AGE and (not reset or reset > now)
+            for checked, reset in (
+                (self.weekly_checked_at, self.weekly_reset_at),
+                (self.five_hour_checked_at, self.five_hour_reset_at),
+            )
+        )
+
+    def has_confirmed_launch_quota(self, now):
+        return self.has_recent_quota(now) and not self.weekly_paused
+
+    def launch_quota_block(self, now):
+        blocked = [
+            reset for remaining, checked, reset in (
+                (self.weekly_remaining, self.weekly_checked_at, self.weekly_reset_at),
+                (self.five_hour_remaining, self.five_hour_checked_at, self.five_hour_reset_at),
+            )
+            if remaining is not None and remaining <= PAUSE_WEEKLY_AT
+            and (not reset or reset > now)
+            and (0 < checked <= now < checked + LAUNCH_QUOTA_MAX_AGE or remaining == 0 and reset > now)
+        ]
+        if self.quota_reset > now and self.quota_reset > max(blocked, default=0):
+            return 0
+        if blocked:
+            return max(blocked) if all(blocked) else 0
+        return None
 
 
 @dataclass
@@ -127,20 +159,20 @@ def _quota_reading(usage, field):
         return None
     window = usage[field]
     remaining = None
+    reset_at = 0
     if isinstance(window, dict):
         remaining = window.get("remainingPercent")
         if not isinstance(remaining, (int, float)) or isinstance(remaining, bool) or not 0 <= remaining <= 100:
             return None
-    elif field != "fiveHours" or window is not None:
+        reset = window.get("resetAt")
+        if isinstance(reset, (int, float)) and not isinstance(reset, bool) and 0 < reset < 253402214400:
+            reset_at = reset
+    elif window is not None:
         return None
     checked_at = usage.get("queryStartedAt", usage.get("fetchedAt"))
     if not isinstance(checked_at, (int, float)) or not 0 < checked_at < float("inf"):
         checked_at = 0
-    return checked_at, remaining
-
-
-def _weekly_reading(usage):
-    return _quota_reading(usage, "oneWeek")
+    return checked_at, remaining, reset_at
 
 
 def refresh_weekly_quota(account):
@@ -204,12 +236,14 @@ def read_accounts(policies):
                 account.profile_dir = folder
                 cached = json.loads(usage or "{}")
                 for field, fallback in (("oneWeek", last_weekly_usage), ("fiveHours", last_five_hour_usage)):
-                    reading = _quota_reading(cached, field) or _quota_reading(json.loads(fallback or "{}"), field)
+                    reading = _quota_reading(cached, field)
+                    if reading is None or (field == "oneWeek" and reading[1] is None):
+                        reading = _quota_reading(json.loads(fallback or "{}"), field) or reading
                     if reading is None:
                         continue
-                    checked_at, remaining = reading
+                    checked_at, remaining, _ = reading
                     key = (account.identity, field)
-                    previous_time, previous_remaining = readings.get(key, (-1, None))
+                    previous_time, previous_remaining, _ = readings.get(key, (-1, None, 0))
                     if checked_at > previous_time or (
                         checked_at == previous_time and remaining is not None
                         and (previous_remaining is None or remaining < previous_remaining)
@@ -237,8 +271,12 @@ def read_accounts(policies):
         except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
             account.reason = str(exc)
     for account in accounts:
-        account.weekly_checked_at, account.weekly_remaining = readings.get((account.identity, "oneWeek"), (0, None))
-        account.five_hour_checked_at, account.five_hour_remaining = readings.get((account.identity, "fiveHours"), (0, None))
+        account.weekly_checked_at, account.weekly_remaining, account.weekly_reset_at = readings.get(
+            (account.identity, "oneWeek"), (0, None, 0)
+        )
+        account.five_hour_checked_at, account.five_hour_remaining, account.five_hour_reset_at = readings.get(
+            (account.identity, "fiveHours"), (0, None, 0)
+        )
     return accounts
 
 
@@ -294,6 +332,14 @@ class Scheduler:
     def cooldown_until(self, account):
         quota = self.quota_cooldowns.get((account.id, account.identity), {})
         return max(self.cooldown.get(account.id, 0), max(quota.values(), default=0))
+
+    def launch_quota_block(self, account, now):
+        if account.reason and not account.quota_reset:
+            return None
+        if (blocked := account.launch_quota_block(now)) is not None:
+            return blocked
+        quota = self.quota_cooldowns.get((account.id, account.identity), {})
+        return 0 if max(quota.values(), default=0) > time.monotonic() else None
 
     def quota_rejected(self, account, delay, started_at):
         key = (account.id, account.identity)
@@ -430,7 +476,10 @@ class Scheduler:
         )
 
     @asynccontextmanager
-    async def reserve(self, owner, authenticate, model=None, *, preferred=None):
+    async def reserve(
+        self, owner, authenticate, model=None, *, preferred=None, prefer_launch_quota=False,
+        excluded_account: Account | None = None,
+    ) -> AsyncIterator[Reservation]:
         ticket = object()
         owner_id = owner["id"]
         if self.waiting >= 64 or len(self.waiters.get(owner_id, ())) >= 12:
@@ -438,7 +487,7 @@ class Scheduler:
         queue = self.waiters[owner_id]
         if not queue:
             self.order.append(owner_id)
-        entry = (ticket, authenticate, model)
+        entry = (ticket, authenticate, model, excluded_account)
         queue.append(entry)
         reservation = None
         deadline = time.monotonic() + 25
@@ -458,6 +507,11 @@ class Scheduler:
                 supports_request = False
                 available = []
                 for account in online:
+                    if excluded_account and (
+                        account.id == excluded_account.id or account.quota_key == excluded_account.quota_key
+                    ):
+                        excluded.append((account.name, "本次模型列表已尝试"))
+                        continue
                     if not self._supports(account, model):
                         reason = "模型不匹配" if account.deployment and account.deployment != model else "上游暂不支持该模型"
                         excluded.append((account.name, reason))
@@ -482,20 +536,25 @@ class Scheduler:
                     raise CapacityError(failure)
 
                 def ready(oid, available_accounts=online):
-                    head, authorize, requested = self.waiters[oid][0]
+                    head, authorize, requested, skipped = self.waiters[oid][0]
                     owner_now = current if head is ticket else authorize()
                     if not owner_now:
                         return False
                     cap = owner_now["cap"]
                     return (cap is None or self.owner_active[oid] < Decimal(cap)) and any(
-                        self._has_capacity(a) and self._supports(a, requested) for a in available_accounts
+                        self._has_capacity(a) and self._supports(a, requested)
+                        and (skipped is None or (a.id != skipped.id and a.quota_key != skipped.quota_key))
+                        for a in available_accounts
                     )
 
                 next_owner = next((oid for oid in self.order if ready(oid)), None)
                 if available and next_owner == owner_id and queue[0][0] is ticket:
                     preference = preferred() if preferred is not None else None
+                    now = time.time()
                     ranked = sorted(available, key=lambda a: (
-                        (a.id, a.quota_key) != preference, self.active[a.id] / a.cap, self.last[a.id],
+                        (a.id, a.quota_key) != preference,
+                        prefer_launch_quota and not a.has_confirmed_launch_quota(now),
+                        self.active[a.id] / a.cap, self.last[a.id],
                     ))
                     selected = ranked[0]
                     preferred_name = next((a.name for a in accounts if (a.id, a.quota_key) == preference), None)

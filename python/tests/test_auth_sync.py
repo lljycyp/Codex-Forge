@@ -14,14 +14,18 @@ from unittest.mock import call, patch
 from bridge.commands import _sync_active_auth_to_profile
 from bridge.commands import reset_profile_usage as reset_profile_usage_command
 from core import db
-from core.app_server_service import read_account_and_rate_limits
+from core.app_server_service import AppServerRequestError, read_account_and_rate_limits
 from core.auth_service import is_newer_auth, is_same_auth_account, parse_last_refresh
 from core.gateway_accounts import PAUSE_WEEKLY_AT, read_accounts, refresh_weekly_quota
+from core.logger import LauncherLogHandler, get_logger
 from core.profile_service import (
     apply_profile, profile_auth_lock,
     sync_codex_home_to_profile, write_profile_auth_json,
 )
-from core.usage_service import _build_profile_usage, _merge_usage_results, _reset_account_scope, reset_profile_usage
+from core.usage_service import (
+    _build_profile_usage, _merge_usage_results, _reset_account_scope,
+    refresh_profile_usage, reset_profile_usage,
+)
 
 
 def make_auth(issued=100, user="user-a", workspace="team-a", refresh=None):
@@ -140,21 +144,57 @@ class AuthSyncTest(unittest.TestCase):
 
     def test_failed_quota_query_can_preserve_actual_token_refresh(self):
         self.server(result={"type": "chatgpt"}, error="network error", updated=make_auth(300))
-        usage = _build_profile_usage(self.profile)
+        usage = _build_profile_usage("work", self.profile)
         self.assertIn("network error", usage["error"])
+        self.assertFalse(usage.get("reauthRequired"))
         self.assertEqual(usage["planType"], "team")
         self.assertEqual(self.read(self.main), make_auth(300))
         self.assertEqual(self.read(self.runtime), make_auth(100))
 
+    def test_revoked_refresh_token_is_reported_and_log_survives_profile_deletion(self):
+        client = self.server()
+        detail = "Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again."
+        client.request.side_effect = [
+            {"account": {"type": "chatgpt"}},
+            AppServerRequestError(f"{detail} extra payload should stay private", -32603),
+            {"account": {"type": "chatgpt"}},
+            {"rateLimits": {"planType": "team"}},
+        ]
+        database = self.root / "forge.db"
+        log_path = self.root / "logs" / "launcher.log"
+        with (
+            patch("core.db.DB_PATH", database),
+            patch("core.usage_service.DB_PATH", database),
+            patch("core.logger._handler", LauncherLogHandler(log_path)),
+        ):
+            logger = get_logger(f"test.revoked.{self.root.name}")
+            handler = logger.handlers[0]
+            self.addCleanup(handler.close)
+            self.addCleanup(logger.removeHandler, handler)
+            db.save_config({"profiles": ["work"]})
+            with patch("core.usage_service.logger", logger):
+                usage = refresh_profile_usage("work", self.profile)
+                self.assertTrue(usage["reauthRequired"])
+                self.assertEqual(db.load_usage_cache()["work"], usage)
+                self.assertFalse(refresh_profile_usage("work", self.profile).get("reauthRequired"))
+            db.save_config({"profiles": []})
+            self.assertEqual(db.load_usage_cache(), {})
+
+        logged = log_path.read_text(encoding="utf-8")
+        self.assertRegex(logged, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} \|")
+        self.assertIn("名称='work' 存储键='profile' RPC错误码=-32603", logged)
+        self.assertIn(detail, logged)
+        self.assertNotIn("extra payload", logged)
+
     def test_failed_query_cannot_install_another_users_tokens(self):
         self.server(result=None, updated=make_auth(300, user="user-b"))
-        _build_profile_usage(self.profile)
+        _build_profile_usage("work", self.profile)
         self.assertEqual(self.read(self.main), make_auth(200))
 
     def test_query_uses_fresh_main_and_keeps_plan_on_failure(self):
         client = self.server()
         before = self.main.stat().st_mtime_ns
-        usage = _build_profile_usage(self.profile)
+        usage = _build_profile_usage("work", self.profile)
         self.assertIn("未读取到有效登录账号", usage["error"])
         self.assertEqual(usage["planType"], "team")
         self.assertEqual(self.read(self.main), make_auth(200))
@@ -196,7 +236,7 @@ class AuthSyncTest(unittest.TestCase):
             apply_profile(self.profile)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            query = pool.submit(_build_profile_usage, self.profile)
+            query = pool.submit(_build_profile_usage, "work", self.profile)
             self.assertTrue(entered.wait(3))
             launch = pool.submit(prepare)
             self.assertTrue(launch_started.wait(3))

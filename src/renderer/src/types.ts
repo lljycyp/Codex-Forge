@@ -92,6 +92,7 @@ export type ProfileUsage = {
   creditsUnlimited?: boolean;
   spendControlReached?: boolean;
   rateLimitReachedType?: string | null;
+  reauthRequired?: boolean;
   error: string | null;
 };
 

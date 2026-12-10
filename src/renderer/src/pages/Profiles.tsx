@@ -366,8 +366,16 @@ export function Profiles({ profiles, runningCount, systemAuthMode, runCommand, o
   const recommendedProfileName = getRecommendedProfileName(profiles);
   const runningProfiles = profiles.filter((profile) => profile.running);
   const detailProfile = profiles.find((profile) => profile.id === profileDetail?.id);
+  const detailUsage = detailProfile?.usage;
   const currentDetail = profileDetail && detailProfile
-    ? { ...profileDetail, active: detailProfile.active, running: detailProfile.running }
+    ? {
+      ...profileDetail,
+      active: detailProfile.active,
+      running: detailProfile.running,
+      usage: detailUsage && detailUsage.fetchedAt >= (profileDetail.usage?.fetchedAt ?? 0)
+        ? detailUsage
+        : profileDetail.usage,
+    }
     : profileDetail;
   const selectedProfile =
     profiles.find((profile) => profile.name === selectedProfileName)
@@ -480,7 +488,9 @@ export function Profiles({ profiles, runningCount, systemAuthMode, runCommand, o
                       </div>
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] text-slate-500">
                         <span className={profile.running ? "font-semibold text-emerald-600" : ""}>{profile.running ? t("运行中") : t("就绪")}</span>
-                        {!profile.authExists ? <span className="font-semibold text-amber-600">{t("认证缺失")}</span> : null}
+                        {needsReauth(profile.usage)
+                          ? <span className="font-semibold text-amber-600">{t("需要重新授权")}</span>
+                          : !profile.authExists ? <span className="font-semibold text-amber-600">{t("认证缺失")}</span> : null}
                         {profile.active ? <span className="font-semibold text-blue-600">{t("当前账号")}</span> : null}
                       </div>
                     </div>
@@ -830,6 +840,7 @@ function ProfileInspector({
     return <div className="grid min-h-[360px] place-items-center px-6 py-8"><Empty description={t("选择账号查看详情")} /></div>;
   }
 
+  const reauthRequired = needsReauth(profile.usage);
   const healthy = isHealthyProfile(profile) && !profile.usage?.error;
   const isRecommended = profile.name === recommendedProfileName;
   const launchText = profile.running ? t("关闭") : t("切换");
@@ -844,7 +855,7 @@ function ProfileInspector({
             <h3 className="mb-0 mt-1.5 truncate text-[15px] font-extrabold text-slate-900">{profile.name}</h3>
           </Tooltip>
           <div className="mt-2 flex flex-wrap gap-1.5">
-            <StatusPill tone={healthy ? "green" : "amber"} text={healthy ? t("认证正常") : t("需要处理")} />
+            <StatusPill tone={healthy ? "green" : "amber"} text={t(reauthRequired ? "需要重新授权" : healthy ? "认证正常" : "需要处理")} />
             {profile.running ? <StatusPill tone="blue" text={t("运行中")} /> : null}
             {isRecommended ? <StatusPill tone="green" text={t("推荐使用")} /> : null}
           </div>
@@ -883,7 +894,7 @@ function ProfileInspector({
                 <div className="grid grid-cols-2 gap-2">
                   <InspectorStat label={t("套餐")} value={formatPlanType(profile.usage?.planType, t)} />
                   <InspectorStat label={t("运行状态")} value={profile.running ? t("运行中") : t("就绪")} />
-                  <InspectorStat label={t("认证状态")} value={profile.authExists ? t("认证正常") : t("认证缺失")} />
+                  <InspectorStat label={t("认证状态")} value={t(reauthRequired ? "需要重新授权" : profile.authExists ? "认证正常" : "认证缺失")} />
                   <InspectorStat label={t("当前账号")} value={profile.active ? t("是") : t("否")} />
                 </div>
                 <Button icon={<RefreshCw size={14} />} loading={refreshing} onClick={() => void onRefreshUsage(profile)}>{t("查询额度")}</Button>
@@ -956,7 +967,8 @@ function ProfileDetailPanel({
   onExportBackup: (profile: ProfileSummary) => Promise<void>;
   onOpenPath: (path: string) => void;
 }) {
-  const authOk = detail.auth.exists && !detail.auth.error;
+  const reauthRequired = needsReauth(detail.usage);
+  const authOk = detail.auth.exists && !detail.auth.error && !reauthRequired;
   const healthTone = authOk && detail.profileDirExists ? "green" : "amber";
   const planText = detail.auth.authMode === "api"
     ? "API Key"
@@ -977,7 +989,7 @@ function ProfileDetailPanel({
                 <h2 className="m-0 truncate text-xl font-extrabold leading-tight text-slate-950">
                   {detail.name}
                 </h2>
-                <StatusPill tone={healthTone} text={authOk ? t("认证正常") : t("需要处理")} />
+                <StatusPill tone={healthTone} text={t(reauthRequired ? "需要重新授权" : authOk ? "认证正常" : "需要处理")} />
                 {detail.running ? <StatusPill tone="blue" text={t("运行中")} /> : null}
               </div>
               <div className="grid gap-1 text-sm text-slate-500">
@@ -1212,7 +1224,11 @@ function PathRow({
 }
 
 function isHealthyProfile(profile: ProfileSummary) {
-  return profile.profileDirExists && profile.authExists;
+  return profile.profileDirExists && profile.authExists && !needsReauth(profile.usage);
+}
+
+function needsReauth(usage: ProfileUsage | null) {
+  return usage?.reauthRequired === true || /refresh token was revoked|\brefresh_token_(?:invalidated|revoked)\b/i.test(usage?.error ?? "");
 }
 
 function getProfileLaunchText(
@@ -1320,6 +1336,14 @@ function formatResetCountdown(value: number | null | undefined, language: "zh-CN
   const seconds = Math.max(0, value - Math.floor(Date.now() / 1000));
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    const remainingHours = hours % 24;
+    if (language === "en-US") {
+      return `in ${days}d${remainingHours ? ` ${remainingHours}h` : ""}${minutes ? ` ${minutes}m` : ""}`;
+    }
+    return `${days}天${remainingHours ? `${remainingHours}个小时` : ""}${minutes ? `${minutes}分钟` : ""}后`;
+  }
   if (language === "en-US") {
     return hours > 0 ? `in ${hours}h ${minutes}m` : `in ${minutes}m`;
   }

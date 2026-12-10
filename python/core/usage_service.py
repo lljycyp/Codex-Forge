@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -38,7 +39,7 @@ def get_cached_profile_usage(profile_name):
 def refresh_profile_usage(profile_name, profile_dir, *, profile_id=None):
     """刷新单个账号额度并写入缓存。"""
     started_at = time.time()
-    usage = _build_profile_usage(profile_dir)
+    usage = _build_profile_usage(profile_name, profile_dir)
     options = {"expected_profile": (profile_name, profile_id)} if profile_id else {}
     cache = _merge_usage_results({profile_name: usage}, started_at, **options)
     return cache.get(profile_name, usage)
@@ -99,6 +100,7 @@ def reset_profile_usage(profile_name, profile_dir, scope, credit_id, attempt_id,
                 else:
                     logger.info("额度重置已拦截 操作=%s 结果=%s", attempt_ref, outcome)
         except Exception as exc:
+            revoked_usage = _revoked_usage_error(profile_name, profile_dir, exc)
             if outcome == "unavailable":
                 logger.warning(
                     "额度重置未确认 操作=%s 已提交=%s 错误类型=%s",
@@ -106,10 +108,10 @@ def reset_profile_usage(profile_name, profile_dir, scope, credit_id, attempt_id,
                 )
                 if submitted or retry:
                     raise
-                current = _usage_error(_normalize_usage_error(str(exc)))
+                current = revoked_usage or _usage_error(_normalize_usage_error(str(exc)))
             else:
                 logger.warning("重置后额度更新失败 操作=%s 错误类型=%s", attempt_ref, type(exc).__name__)
-                current = _usage_error("暂时无法读取最新额度，请重新查询额度")
+                current = revoked_usage or _usage_error("暂时无法读取最新额度，请重新查询额度")
         try:
             usage = _merge_usage_results({profile_name: current}, started_at)[profile_name]
         except Exception as exc:
@@ -129,7 +131,7 @@ def refresh_all_profile_usage(profile_dirs):
     results = {}
     for profile_name, profile_dir in profile_dirs.items():
         try:
-            results[profile_name] = _build_profile_usage(Path(profile_dir))
+            results[profile_name] = _build_profile_usage(profile_name, profile_dir)
         except Exception as exc:
             results[profile_name] = _usage_error(f"额度读取失败：{exc}")
 
@@ -177,7 +179,7 @@ def remove_cached_usage(profile_name):
         save_usage_cache(cache)
 
 
-def _build_profile_usage(profile_dir):
+def _build_profile_usage(profile_name, profile_dir):
     """通过官方 App Server 读取账号和 Codex 额度。"""
     profile_dir = Path(profile_dir)
     with profile_auth_lock(profile_dir):
@@ -191,11 +193,14 @@ def _build_profile_usage(profile_dir):
             scope = _reset_account_scope(auth_path) if rate_limits.get("rateLimitResetCredits") else None
             return {**_map_app_server_usage(account, rate_limits, scope), "queryStartedAt": query_started_at}
         except Exception as exc:
+            revoked_usage = _revoked_usage_error(profile_name, profile_dir, exc)
             plan_type = None
             try:
                 plan_type = extract_auth(json.loads(auth_path.read_text(encoding="utf-8"))).get("planType")
             except (OSError, ValueError):
                 pass
+            if revoked_usage:
+                return {**revoked_usage, "planType": plan_type, "queryStartedAt": query_started_at}
             message = _normalize_usage_error(str(exc))
             return _usage_error(message, None if "API Key" in message else plan_type)
 
@@ -292,6 +297,24 @@ def _usage_error(message, plan_type=None):
         "rateLimitReachedType": None,
         "error": message,
     }
+
+
+def _revoked_usage_error(profile_name, profile_dir, exc):
+    # Only retain the recognized upstream error text, never the surrounding payload.
+    detail = re.search(
+        r"(?:Your access token could not be refreshed because your )?refresh token was revoked"
+        r"(?:\. Please log out and sign in again\.)?|\brefresh_token_(?:invalidated|revoked)\b",
+        str(exc),
+        re.IGNORECASE,
+    )
+    if detail is None:
+        return None
+    code = exc.code if isinstance(exc, AppServerRequestError) and isinstance(exc.code, int) else None
+    logger.warning(
+        "账号刷新令牌被撤销 名称=%r 存储键=%r RPC错误码=%s 错误=%s",
+        profile_name, Path(profile_dir).name, code, detail.group(),
+    )
+    return {**_usage_error(f"额度读取失败：{detail.group()}"), "reauthRequired": True}
 
 
 def _optional_int(value):

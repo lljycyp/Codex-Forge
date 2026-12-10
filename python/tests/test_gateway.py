@@ -1,8 +1,12 @@
 import asyncio
 import base64
 import json
+import os
+import shutil
 import sqlite3
 import ssl
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -21,7 +25,7 @@ from core.gateway_accounts import Account
 from core.gateway_launch import (
     BALANCED_CHATGPT_FLAG, BALANCED_FLAG, OVERRIDE, prepare_launch, workspace_startup_failure,
 )
-from core.gateway_store import GatewayStore
+from core.gateway_store import REQUEST_HISTORY_LIMIT, GatewayStore, digest
 
 
 class GatewayDesktopLaunch(unittest.TestCase):
@@ -216,7 +220,8 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.release.set()
         await self.client.close()
-        await self.gateway.close()
+        if not self.gateway.client.closed:
+            await self.gateway.close()
         await self.origin.close()
         self.temp.cleanup()
 
@@ -230,10 +235,172 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_gateway_record_leaves_unreported_token_counts_unknown(self):
         status, _ = await self.post({"input": "hello"})
         self.assertEqual(status, 200)
-        row = self.gateway.status()["records"][0]
+        row = self.store.request_history({})["records"][0]
         self.assertEqual(row["continuations"], 0)
         for field in ("inputTokens", "cachedTokens", "outputTokens"):
-            self.assertNotIn(field, row)
+            self.assertIsNone(row[field])
+
+    async def test_http_and_websocket_history_survives_gateway_process_restart(self):
+        self.assertEqual((await self.post({"input": "http input"}))[0], 200)
+        async with self.client.ws_connect(self.base + "/responses", headers=self.headers(1)) as ws:
+            await ws.send_json({"type": "response.create", "input": "websocket input"})
+            while (await ws.receive_json(timeout=3))["type"] != "response.completed":
+                pass
+
+        original = await self.gateway.command("request_history", {})
+        self.assertEqual({row["protocol"] for row in original["records"]}, {"HTTP", "WS"})
+        self.store.set_option("enabled", False)
+        await self.gateway.close()
+
+        worker_directory = Path(self.temp.name) / "CodexForge" / "gateway"
+        worker_directory.mkdir(parents=True)
+        shutil.copyfile(self.store.directory / "gateway.sqlite", worker_directory / "gateway.sqlite")
+
+        query = {"protocol": "WS", "owner": "two", "result": "response.completed"}
+        completed = await asyncio.to_thread(
+            subprocess.run, [sys.executable, "-m", "bridge.cli", "serve_gateway"],
+            cwd=Path(__file__).resolve().parents[1], env={**os.environ, "LOCALAPPDATA": self.temp.name},
+            input=json.dumps({"id": 1, "command": "request_history", "payload": {}}) + "\n"
+            + json.dumps({"id": 2, "command": "request_history", "payload": query}) + "\n",
+            capture_output=True, encoding="utf-8", timeout=15, check=True,
+        )
+        unfiltered, filtered = [json.loads(line) for line in completed.stdout.splitlines()]
+        self.assertTrue(unfiltered["ok"], unfiltered)
+        self.assertTrue(filtered["ok"], filtered)
+        self.assertEqual(unfiltered["data"], original)
+        self.assertEqual(filtered["data"]["records"], [row for row in original["records"] if row["protocol"] == "WS"])
+
+    async def test_full_history_query_runs_alongside_http_generation(self):
+        at = time.time_ns() // 1_000_000
+        self.store.db.execute("BEGIN IMMEDIATE")
+        with self.store.db:
+            self.store.db.executemany("""
+                INSERT INTO request_history(id, at, ownerId, owner, accountId, account, model, protocol, result, ms, continuations)
+                VALUES(?, ?, 'local', 'source', 'A', 'A', 'test', 'HTTP', 'response.completed', 1, 0)
+                """, ((str(i), at) for i in range(REQUEST_HISTORY_LIMIT)))
+        query_started = threading.Event()
+        finish_query = threading.Event()
+        read_history = self.store._query_request_history
+
+        def slow_reader(reader, query):
+            def trace(statement):
+                if statement.startswith("SELECT count(*)"):
+                    query_started.set()
+                    finish_query.wait(timeout=5)
+
+            reader.set_trace_callback(trace)
+            return read_history(reader, query)
+
+        with patch.object(self.store, "_query_request_history", side_effect=slow_reader):
+            pending = asyncio.create_task(self.gateway.command("request_history", {"owner": "source", "model": "test"}))
+            try:
+                self.assertTrue(await asyncio.to_thread(query_started.wait, 3))
+                self.assertEqual((await asyncio.wait_for(self.post({"input": "during query"}), 2))[0], 200)
+                self.assertEqual(self.store.list_keys()[0]["calls"], 1)
+                self.assertFalse(pending.done())
+            finally:
+                finish_query.set()
+                history = await pending
+        self.assertEqual(history["total"], REQUEST_HISTORY_LIMIT)
+
+    async def test_history_cache_is_reused_until_insert_or_cleanup(self):
+        with patch.object(self.store, "request_history", wraps=self.store.request_history) as read:
+            self.assertEqual((await self.gateway.command("request_history", {}))["total"], 0)
+            self.assertEqual((await self.gateway.command("request_history", {}))["total"], 0)
+            self.assertEqual(read.call_count, 1)
+
+            self.assertEqual((await self.post({"input": "new"}))[0], 200)
+            self.assertEqual((await self.gateway.command("request_history", {}))["total"], 1)
+            self.assertEqual(read.call_count, 2)
+
+            self.store.db.execute("UPDATE request_history SET at=0")
+            self.store.purge_request_history()
+            self.assertEqual((await self.gateway.command("request_history", {}))["total"], 0)
+            self.assertEqual(read.call_count, 3)
+
+    async def test_local_models_prefers_recent_quota_and_retries_once(self):
+        attempts = []
+
+        async def models(request):
+            auth = request.headers["Authorization"]
+            attempts.append(auth)
+            if auth == "Bearer upstream-B":
+                return web.json_response({"error": {"code": "usage_limit_reached"}}, status=429)
+            return web.json_response({"data": []})
+
+        app = web.Application()
+        app.router.add_get("/models", models)
+        async with TestServer(app) as origin:
+            for account in self.accounts:
+                account.base = str(origin.make_url("")).rstrip("/")
+            confirmed = self.accounts[1]
+            confirmed.weekly_remaining = 40
+            confirmed.weekly_checked_at = confirmed.five_hour_checked_at = time.time()
+            key = self.gateway.local_key()
+            self.gateway.local_key_hash = digest(key)
+            async with self.client.get(self.base + "/models", headers=self.headers()) as response:
+                self.assertEqual(response.status, 200)
+            self.assertEqual(attempts, ["Bearer upstream-A"])
+            self.gateway.scheduler.last.clear()
+            attempts.clear()
+
+            async with self.client.get(self.base + "/models", headers={"Authorization": "Bearer " + key}) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(await response.json(), {"data": []})
+            self.assertEqual(attempts, ["Bearer upstream-B", "Bearer upstream-A"])
+            self.assertFalse(self.gateway.scheduler.eligible(confirmed))
+
+            self.accounts[0].enabled = False
+            self.gateway.scheduler.cooldown.clear()
+            attempts.clear()
+            async with self.client.get(self.base + "/models", headers={"Authorization": "Bearer " + key}) as response:
+                self.assertEqual(response.status, 429)
+                body = await response.json()
+                self.assertEqual(body["error"]["code"], "usage_limit_reached")
+            self.assertEqual(attempts, ["Bearer upstream-B"])
+
+    async def test_launch_rechecks_stale_quota_after_its_reset_time(self):
+        exhausted, recovered = self.accounts
+        now = time.time()
+        for account in self.accounts:
+            account.profile_dir = Path(self.temp.name) / account.id
+            account.weekly_remaining = 40
+            account.weekly_checked_at = account.five_hour_checked_at = now
+            account.five_hour_remaining = 0
+            account.five_hour_reset_at = now + 3600
+        recovered.five_hour_reset_at = now - 1
+
+        def refresh(account):
+            account.five_hour_checked_at = time.time()
+            account.five_hour_remaining = 50
+            account.five_hour_reset_at = time.time() + 3600
+
+        with patch("core.gateway.refresh_weekly_quota", side_effect=refresh) as check:
+            self.assertFalse(await self.gateway.check_launch_quota())
+        check.assert_called_once_with(recovered)
+        self.assertFalse(self.gateway.scheduler.eligible(exhausted))
+
+    async def test_launch_blocks_confirmed_exhaustion_but_allows_unknown_fallback(self):
+        now = time.time()
+        for account in self.accounts:
+            account.profile_dir = Path(self.temp.name) / account.id
+            account.weekly_remaining = 30
+            account.five_hour_remaining = 0
+            account.five_hour_reset_at = now + 3600
+            account.weekly_checked_at = account.five_hour_checked_at = now
+        with patch("core.gateway.prepare_launch") as prepare:
+            with self.assertRaisesRegex(ValueError, "参与调度的账号额度均不足[\\s\\S]*预计最早恢复"):
+                await self.gateway.command("launch", {})
+            prepare.assert_not_called()
+
+            unknown = self.accounts[0]
+            unknown.five_hour_remaining = None
+            unknown.five_hour_checked_at = 0
+            prepare.return_value.native_auth = False
+            prepare.return_value.start.return_value = {"pid": 123}
+            with patch("core.gateway.refresh_weekly_quota", side_effect=TimeoutError):
+                self.assertEqual(await self.gateway.command("launch", {}), {"pid": 123, "quotaUnconfirmed": True})
+            prepare.return_value.start.assert_called_once()
 
     async def test_models_403_reports_selected_account_and_sanitized_rejection(self):
         async def models(request):
@@ -319,7 +486,7 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
                         await ws.send_json({"type": "response.create", "model": "test", "input": "private input"})
                         event = await ws.receive_json(timeout=5)
                         self.assertEqual((event["type"], event["code"]), ("error", "invalid_request_error"))
-                    self.assertEqual(self.gateway.status()["records"][0]["result"], "502 invalid_request_error")
+                    self.assertEqual(self.store.request_history({})["records"][0]["result"], "502 invalid_request_error")
                     self.assertEqual([record.getMessage() for record in logs.records], ["网关 502 " + diagnostic])
 
     async def test_switch_configures_live_gateway_before_desktop_launch(self):
@@ -392,7 +559,7 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
             self.release.set()
             results = await asyncio.wait_for(asyncio.gather(*requests), 3)
         self.assertEqual(results, [200] * 10)
-        self.assertEqual(self.gateway.proto.records[0]["owner"], "本机")
+        self.assertEqual(self.store.request_history({})["records"][0]["owner"], "本机")
         self.assertEqual(self.seen[0][0], "Bearer upstream-A")
 
         restarted = Gateway(GatewayStore(self.store.directory), lambda _: self.accounts)
@@ -760,7 +927,7 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
                 done = await ws.receive_json(timeout=3)
                 self.assertEqual(done["type"], "response.completed")
                 self.assertEqual(
-                    self.gateway.status()["records"][0]["result"], "response.completed (续接需完整历史)"
+                    self.store.request_history({})["records"][0]["result"], "response.completed (续接需完整历史)"
                 )
 
                 await ws.send_json({
@@ -867,9 +1034,11 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await ws.receive_json(timeout=3))["type"], "response.output_item.done")
                 self.assertEqual((await ws.receive_json(timeout=3))["type"], "response.completed")
         self.assertEqual(len(self.seen), 3)
-        self.assertTrue(all("续接需完整历史" in entry["result"] for entry in self.gateway.proto.records))
+        self.assertEqual(self.store.request_history({})["records"], [])
+        self.assertTrue((await self.gateway.command("request_history", {}))["writeFailed"])
+        self.assertEqual(self.store.list_keys()[0]["calls"], 0)
         self.assertTrue(any("续接快照写入失败" in line for line in logs.output))
-        self.assertTrue(any("请求计数写入失败" in line for line in logs.output))
+        self.assertTrue(any("请求历史写入失败" in line for line in logs.output))
 
     async def test_limiter_and_revocation_while_queued(self):
         first = asyncio.create_task(self.post({"model": "hold", "input": "one"}))

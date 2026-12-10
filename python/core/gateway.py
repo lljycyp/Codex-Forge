@@ -7,8 +7,10 @@ import ipaddress
 import json
 import secrets
 import socket
+import sqlite3
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import aiohttp
@@ -22,11 +24,13 @@ from core.gateway_client_bundle import export_client_bundle
 from core.gateway_launch import WORKSPACE_STARTUP_SECONDS, prepare_launch, workspace_startup_failure
 from core.gateway_store import DEFAULT_WS_CONNECTION_LIMIT, GatewayStore, digest
 from core.gateway_tls import ensure_public_ca, server_tls
-from core.logger import get_logger
+from core.logger import get_logger, maintain_logs
 from core.profile_service import get_active_auth_path
 
 
 LOCAL_OWNER = {"id": "local", "name": "本机", "cap": None, "websocketLimit": None}
+LAUNCH_QUOTA_REFRESH_SECONDS = 3
+LAUNCH_QUOTA_REFRESH_LIMIT = 2
 logger = get_logger(__name__)
 
 
@@ -64,12 +68,19 @@ class Gateway:
         self.local_chatgpt = store.option("localChatgpt") is True
         self.desktop_startup: tuple[int, float] | None = None
         self.workspace_failure = None
+        self.history_lock = asyncio.Lock()
+        self.history_cache = None
         self.housekeeping = asyncio.create_task(self.purge_expired())
 
     async def purge_expired(self):
         while True:
             await asyncio.sleep(60)
-            self.store.purge()
+            try:
+                self.store.purge()
+                self.store.purge_request_history()
+            except sqlite3.Error as exc:
+                logger.warning("清理网关过期数据失败 错误类型=%s", type(exc).__name__)
+            await asyncio.to_thread(maintain_logs)
 
     def local_key(self):
         return self.store.secret("localKey", lambda: ("fg_" + secrets.token_urlsafe(32)).encode()).decode()
@@ -100,6 +111,7 @@ class Gateway:
         task = asyncio.create_task(self.refresh_account_usage(account))
         self.weekly_refreshes.add(task)
         task.add_done_callback(self.weekly_refreshes.discard)
+        return task
 
     async def refresh_account_usage(self, account):
         try:
@@ -211,7 +223,6 @@ class Gateway:
             "workspaceFailure": self.workspace_failure,
             "lastUpstreamForbidden": self.proto.last_upstream_forbidden,
             "active": sum(active.values()),
-            "records": list(self.proto.records),
             "accounts": [
                 {
                     "id": a.id,
@@ -228,12 +239,56 @@ class Gateway:
             ],
         }
 
-    def local_launch_config(self):
-        if not any(self.scheduler.eligible(a) for a in self.accounts()):
-            raise ValueError("没有可用账号，请前往「负载均衡」检查并启用参与调度的账号")
-        return f"https://127.0.0.1:{self.port}/v1", ensure_public_ca(self.store)
+    async def check_launch_quota(self):
+        def confirmed(accounts, now):
+            return any(self.scheduler.eligible(a) and a.has_confirmed_launch_quota(now) for a in accounts)
+
+        self.refreshed = -100.0
+        accounts = [a for a in self.accounts() if a.enabled]
+        now = time.time()
+        if confirmed(accounts, now):
+            return False
+
+        candidates = [
+            a for a in accounts if a.profile_dir is not None and not a.reason
+            and not a.has_recent_quota(now) and a.launch_quota_block(now) is None
+            and self.scheduler.cooldown_until(a) <= time.monotonic()
+        ]
+        if candidates:
+            await asyncio.wait(
+                [self.start_weekly_refresh(a) for a in candidates[:LAUNCH_QUOTA_REFRESH_LIMIT]],
+                timeout=LAUNCH_QUOTA_REFRESH_SECONDS,
+            )
+            accounts = [a for a in self.accounts() if a.enabled]
+            now = time.time()
+            if confirmed(accounts, now):
+                return False
+
+        unknown = any(
+            a.profile_dir is not None and not a.reason and not a.has_recent_quota(now)
+            and a.launch_quota_block(now) is None for a in accounts
+        )
+        if any(self.scheduler.eligible(a) for a in accounts):
+            return unknown
+
+        blocks = [self.scheduler.launch_quota_block(a, now) for a in accounts]
+        if blocks and all(reset is not None for reset in blocks):
+            detail = ""
+            if all(blocks):
+                first_reset = min(reset for reset in blocks if reset)
+                detail = "\n预计最早恢复\n" + datetime.fromtimestamp(first_reset).strftime("%Y-%m-%d %H:%M")
+            raise ValueError("参与调度的账号额度均不足，暂时无法启动" + detail)
+        if unknown:
+            raise ValueError("暂时无法确认账号额度，请刷新额度后重试")
+        raise ValueError("没有可用账号，请前往「负载均衡」检查并启用参与调度的账号")
 
     async def command(self, cmd, p) -> dict[str, object]:
+        if cmd == "request_history":
+            async with self.history_lock:
+                key = (self.store.history_revision, p.copy())
+                if self.history_cache is None or self.history_cache[0] != key:
+                    self.history_cache = (key, await asyncio.to_thread(self.store.request_history, p))
+                return {**self.history_cache[1], "writeFailed": self.proto.history_write_failed}
         if cmd == "status":
             if self.desktop_startup is not None:
                 pid, started_at = self.desktop_startup
@@ -286,7 +341,8 @@ class Gateway:
             self.refreshed = -100
             self.scheduler.changed.set()
         elif cmd in ("prepare_launch", "launch"):
-            base, ca = self.local_launch_config()
+            quota_unconfirmed = await self.check_launch_quota() if cmd == "launch" else False
+            base, ca = f"https://127.0.0.1:{self.port}/v1", ensure_public_ca(self.store)
             key = self.local_key()
             self.local_key_hash = digest(key)
             plan = await asyncio.to_thread(
@@ -307,6 +363,8 @@ class Gateway:
                     self.workspace_failure = None
                     pid = result.get("pid")
                     self.desktop_startup = (pid, started_at) if plan.native_auth and isinstance(pid, int) else None
+                    if quota_unconfirmed:
+                        result["quotaUnconfirmed"] = True
                     return result
                 return {"base": base, "ca": str(ca)}
             except Exception:
@@ -337,16 +395,36 @@ class Gateway:
 
 async def serve():
     g = Gateway(GatewayStore(CONFIG_DIR / "gateway"))
+    history_tasks = set()
+
+    def reply(msg, result):
+        print(json.dumps({"id": msg.get("id"), **result}, ensure_ascii=False), flush=True)
+
+    async def dispatch(msg):
+        try:
+            value = await g.command(msg["command"], msg.get("payload", {}))
+            result = {"ok": True, "data": value, "error": ""}
+        except Exception as exc:  # noqa: BLE001 - isolate each desktop IPC command
+            result = {"ok": False, "data": {}, "error": str(exc)}
+        reply(msg, result)
+
     try:
         await g.restore()
         while line := await asyncio.to_thread(sys.stdin.buffer.readline):
-            msg = {}
             try:
                 msg = json.loads(line)
-                value = await g.command(msg["command"], msg.get("payload", {}))
-                result = {"ok": True, "data": value, "error": ""}
-            except Exception as exc:  # noqa: BLE001 - isolate each desktop IPC command
-                result = {"ok": False, "data": {}, "error": str(exc)}
-            print(json.dumps({"id": msg.get("id"), **result}, ensure_ascii=False), flush=True)
+                if not isinstance(msg, dict):
+                    raise ValueError("网关命令格式无效")
+            except ValueError as exc:
+                reply({}, {"ok": False, "data": {}, "error": str(exc)})
+                continue
+            if msg.get("command") == "request_history":
+                task = asyncio.create_task(dispatch(msg))
+                history_tasks.add(task)
+                task.add_done_callback(history_tasks.discard)
+            else:
+                await dispatch(msg)
     finally:
+        if history_tasks:
+            await asyncio.gather(*history_tasks)
         await g.close()

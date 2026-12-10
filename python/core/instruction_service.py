@@ -12,21 +12,6 @@ from core.profile_service import get_active_codex_dir, get_active_config_path
 DEFAULT_TEMPLATE_DIR = CONFIG_DIR / "instruction_templates"
 BUILTIN_TEMPLATES = (
     {
-        "id": "builtin-gpt-5.5-unrestricted",
-        "title": "GPT-5.5 破除限制",
-        "filename": "gpt5.5-unrestricted.md",
-    },
-    {
-        "id": "builtin-gpt-5.6-sol-unrestricted",
-        "title": "GPT-5.6 Sol 破除限制",
-        "filename": "gpt-5.6-sol-unrestricted.md",
-    },
-    {
-        "id": "builtin-gpt-5.6-sol",
-        "title": "GPT-5.6 Sol",
-        "filename": "gpt-5.6-sol.md",
-    },
-    {
         "id": "builtin-gpt-6-astra",
         "title": "GPT-6 Astra",
         "filename": "gpt-6-astra.md",
@@ -37,6 +22,11 @@ BUILTIN_TEMPLATES = (
         "filename": "gpt-6.1-sol.md",
     },
 )
+RETIRED_BUILTIN_IDS = {
+    "builtin-gpt-5.5-unrestricted",
+    "builtin-gpt-5.6-sol-unrestricted",
+    "builtin-gpt-5.6-sol",
+}
 
 
 def list_instruction_templates(_payload=None):
@@ -176,7 +166,7 @@ def _load_index(template_dir=None):
         template_id = str(item.get("id") or "").strip()
         title = str(item.get("title") or "").strip()
         filename = _safe_filename(item.get("filename") or title)
-        if template_id and title:
+        if template_id and title and template_id not in RETIRED_BUILTIN_IDS:
             result.append({"id": template_id, "title": title, "filename": filename})
     return result
 

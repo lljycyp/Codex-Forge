@@ -3,11 +3,12 @@ import base64
 import contextlib
 import json
 import mimetypes
+import re
 import secrets
 import sqlite3
 import time
 import uuid
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict
 from collections.abc import AsyncGenerator, Callable
 from pathlib import PurePath
 
@@ -189,7 +190,7 @@ class Protocol:
     def __init__(self, store, scheduler, client, identify, local):
         self.store, self.scheduler, self.client = store, scheduler, client
         self.identify, self.local = identify, local
-        self.records = deque(maxlen=100)
+        self.history_write_failed = False
         self.session_accounts: OrderedDict[tuple[str, str, str | None], tuple[str, str]] = OrderedDict()
         self.sockets = {}
         self.pending_handshakes = {}
@@ -380,19 +381,39 @@ class Protocol:
         )
 
     async def models(self, request):
-        async with self.scheduler.reserve(request[OWNER], request[AUTH]) as reservation:
-            account = reservation.account
-            started_at = time.monotonic()
-            async with self.client.get(
-                account.base + "/models",
-                headers=self.headers(account, request),
-                params={"client_version": request.query.get("client_version", "0.169.0")}
-                if account.base == CHATGPT_BASE
-                else {},
-                allow_redirects=False,
-            ) as resp:
-                await self.check(resp, account, started_at, "GET /v1/models")
-                return web.Response(body=await resp.read(), content_type="application/json")
+        owner = request[OWNER]
+        local = owner["id"] == "local"
+        first_limit = None
+        attempted = None
+        while True:
+            account = None
+            try:
+                async with self.scheduler.reserve(
+                    owner, request[AUTH], prefer_launch_quota=local, excluded_account=attempted,
+                ) as reservation:
+                    account = reservation.account
+                    started_at = time.monotonic()
+                    async with self.client.get(
+                        account.base + "/models",
+                        headers=self.headers(account, request),
+                        params={"client_version": request.query.get("client_version", "0.169.0")}
+                        if account.base == CHATGPT_BASE
+                        else {},
+                        allow_redirects=False,
+                    ) as resp:
+                        await self.check(resp, account, started_at, "GET /v1/models")
+                        return web.Response(body=await resp.read(), content_type="application/json")
+            except ProtocolError as exc:
+                if not local or account is None or attempted is not None or exc.status != 429 or exc.code not in (
+                    "usage_limit_reached", "insufficient_quota",
+                ):
+                    raise
+                first_limit = exc
+                attempted = account
+            except CapacityError:
+                if first_limit is not None:
+                    raise first_limit from None
+                raise
 
     async def compact(self, request):
         body = await request.json()
@@ -634,6 +655,7 @@ class Protocol:
         async with self.scheduler.reserve(owner, request[AUTH], model, preferred=preferred) as reservation:
             started = time.monotonic()
             status = "interrupted"
+            error_code = None
             checkpoint_saved = True
             outputs = {}
             protocol = "WS" if websocket else "HTTP"
@@ -667,6 +689,7 @@ class Protocol:
                         status = kind if checkpoint_saved else kind + " (续接需完整历史)"
                         if kind in ("response.failed", "error"):
                             error = (event.get("response") or {}).get("error") or event.get("error") or event
+                            error_code = error.get("code")
                             if error.get("code") in ("model_not_found", "unsupported_model"):
                                 self.scheduler.mark_unsupported(account.id, wire.get("model"))
                             if error.get("code") in ("rate_limit_exceeded", "usage_limit_reached"):
@@ -677,6 +700,7 @@ class Protocol:
                 if exc.code in ("model_not_found", "unsupported_model"):
                     self.scheduler.mark_unsupported(reservation.account.id, wire.get("model"))
                 status = f"{exc.status} {exc.code}"
+                error_code = exc.code
                 raise
             except asyncio.CancelledError as exc:
                 reason = exc.args[0] if exc.args else None
@@ -699,23 +723,26 @@ class Protocol:
                         interruption[0], account.name, account.id, str(model or "")[:100], protocol, interruption[1],
                     )
                 await events.aclose()
-                self.records.appendleft(
-                    {
+                if not isinstance(error_code, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", error_code):
+                    error_code = None
+                try:
+                    self.store.record_request({
                         "id": uuid.uuid4().hex,
-                        "at": int(time.time()),
+                        "at": time.time_ns() // 1_000_000,
+                        "ownerId": owner["id"],
                         "owner": owner["name"],
+                        "accountId": account.id,
                         "account": account.name,
                         "model": str(body.get("model", ""))[:100],
                         "protocol": protocol,
                         "result": status,
+                        "errorCode": error_code,
                         "ms": round((time.monotonic() - started) * 1000),
                         **metrics,
-                    }
-                )
-                try:
-                    self.store.record_call(owner["id"])
+                    })
                 except sqlite3.Error as exc:
-                    logger.warning("网关请求计数写入失败 错误=%s", exc)
+                    self.history_write_failed = True
+                    logger.warning("网关请求历史写入失败 错误类型=%s", type(exc).__name__)
 
     async def upstream(self, account, headers, wire, websocket, started_at, connection=None):
         url = account.base + "/responses"

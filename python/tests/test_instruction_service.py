@@ -22,7 +22,9 @@ class InstructionServiceTests(unittest.TestCase):
             self.assertEqual([item["filename"] for item in BUILTIN_TEMPLATES], [item["filename"] for item in first["templates"]])
             self.assertTrue(all(not item["enabled"] for item in first["templates"]))
             self.assertEqual("", first["currentInstructionFile"])
-            self.assertEqual(5, len(second["templates"]))
+            self.assertEqual(["gpt-6-astra.md", "gpt-6.1-sol.md"], [
+                item["filename"] for item in second["templates"]
+            ])
             self.assertEqual(first, second)
             self.assertFalse(Path(payload["configPath"]).exists())
             for template in BUILTIN_TEMPLATES:
@@ -43,15 +45,20 @@ class InstructionServiceTests(unittest.TestCase):
             })
 
             self.assertEqual("custom content", existing.read_text(encoding="utf-8"))
-            self.assertEqual(5, len(state["templates"]))
+            self.assertEqual(2, len(state["templates"]))
 
-    def test_upgrade_preserves_existing_templates_and_enabled_config(self):
+    def test_upgrade_hides_retired_builtins_and_preserves_user_config(self):
         with tempfile.TemporaryDirectory() as temp_dir, patch("core.db.DB_PATH", Path(temp_dir) / "forge.db"):
             root = Path(temp_dir)
             template_dir = root / "templates"
             template_dir.mkdir()
-            legacy_templates = [dict(item) for item in BUILTIN_TEMPLATES[:2]]
-            legacy_templates[0]["title"] = "My customized template"
+            custom_template = {"id": "custom", "title": "GPT-5.6 Sol", "filename": "my-template.md"}
+            legacy_templates = [
+                {"id": "builtin-gpt-5.5-unrestricted", "title": "GPT-5.5", "filename": "gpt5.5-unrestricted.md"},
+                {"id": "builtin-gpt-5.6-sol-unrestricted", "title": "GPT-5.6 Sol", "filename": "gpt-5.6-sol-unrestricted.md"},
+                {"id": "builtin-gpt-5.6-sol", "title": "GPT-5.6 Sol", "filename": "gpt-5.6-sol.md"},
+                custom_template,
+            ]
             for template in legacy_templates:
                 (template_dir / template["filename"]).write_text("custom content", encoding="utf-8")
             db.save_instruction_templates(str(template_dir.resolve()), legacy_templates)
@@ -65,16 +72,10 @@ class InstructionServiceTests(unittest.TestCase):
 
             self.assertEqual(first, second)
             self.assertEqual(config_content, config_path.read_bytes())
-            self.assertEqual(legacy_templates, [
-                {key: item[key] for key in ("id", "title", "filename")}
-                for item in first["templates"][:2]
+            self.assertEqual([custom_template["filename"], "gpt-6-astra.md", "gpt-6.1-sol.md"], [
+                item["filename"] for item in first["templates"]
             ])
-            self.assertEqual({"gpt-5.6-sol.md", "gpt-6-astra.md", "gpt-6.1-sol.md"}, {
-                item["filename"] for item in first["templates"][2:]
-            })
-            self.assertEqual(["gpt-5.6-sol-unrestricted.md"], [
-                item["filename"] for item in first["templates"] if item["enabled"]
-            ])
+            self.assertEqual("gpt-5.6-sol-unrestricted.md", first["currentInstructionFile"])
             for template in legacy_templates:
                 self.assertEqual("custom content", (template_dir / template["filename"]).read_text(encoding="utf-8"))
 
