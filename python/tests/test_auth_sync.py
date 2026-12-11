@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import call, patch
 
-from bridge.commands import _sync_active_auth_to_profile
+from bridge.commands import _sync_active_auth_to_profile, invoke
 from bridge.commands import reset_profile_usage as reset_profile_usage_command
 from core import db
 from core.app_server_service import AppServerRequestError, read_account_and_rate_limits
@@ -101,6 +101,40 @@ class AuthSyncTest(unittest.TestCase):
                 write_profile_auth_json(self.runtime, candidate)
                 self.assertFalse(sync_codex_home_to_profile(self.profile))
                 self.assertEqual(self.read(self.main), make_auth(200))
+
+    def test_reauthorize_updates_only_the_original_profile_and_refreshes_usage(self):
+        renewed = make_auth(300)
+        system_auth = self.system / "auth.json"
+        write_profile_auth_json(system_auth, make_auth(250, user="user-b"))
+        record = {"id": "profile-id", "dir_name": self.profile.name}
+        with (
+            patch("bridge.commands.load_config", return_value={"profiles": ["work"], "profile_root": str(self.root)}),
+            patch("bridge.commands.db.get_profile", return_value=record),
+            patch("bridge.commands.login_with_browser", return_value=renewed),
+            patch("bridge.commands.refresh_profile_usage_cache", return_value={"planType": "team"}) as refresh,
+        ):
+            result = invoke("reauthorize_profile", {"name": "work", "profileId": record["id"]})
+
+        self.assertTrue(result["ok"], result["error"])
+        self.assertEqual(self.read(self.main), renewed)
+        self.assertEqual(self.read(system_auth), make_auth(250, user="user-b"))
+        refresh.assert_called_once_with("work", self.profile, profile_id=record["id"])
+
+    def test_reauthorize_rejects_a_different_user_or_workspace(self):
+        record = {"id": "profile-id", "dir_name": self.profile.name}
+        for candidate in (make_auth(300, user="user-b"), make_auth(300, workspace="team-b")):
+            with (
+                self.subTest(candidate=candidate["tokens"]["account_id"]),
+                patch("bridge.commands.load_config", return_value={"profiles": ["work"], "profile_root": str(self.root)}),
+                patch("bridge.commands.db.get_profile", return_value=record),
+                patch("bridge.commands.login_with_browser", return_value=candidate),
+                patch("bridge.commands.refresh_profile_usage_cache") as refresh,
+            ):
+                result = invoke("reauthorize_profile", {"name": "work", "profileId": record["id"]})
+                self.assertFalse(result["ok"])
+                self.assertIn("登录用户或工作区与原账号不一致", result["error"])
+                self.assertEqual(self.read(self.main), make_auth(200))
+                refresh.assert_not_called()
 
     def test_shared_team_id_alone_does_not_identify_a_user(self):
         auth = make_auth()

@@ -436,6 +436,8 @@ const en: Record<string, string> = {
   "认证正常": "Auth OK",
   "需要处理": "Needs attention",
   "需要重新授权": "Re-auth needed",
+  "重新授权": "Re-authorize",
+  "账号已重新授权": "Account re-authorized",
   "待创建": "Pending",
   "概览": "Overview",
   "一周额度": "Weekly usage",

@@ -43,6 +43,7 @@ from core.profile_service import (
     get_profile_auth_path,
     sync_auth_file,
     profile_auth_lock,
+    write_profile_auth_json,
 )
 from core.instruction_service import (
     delete_instruction_template as delete_instruction_template_service,
@@ -105,6 +106,7 @@ def invoke(command, payload=None):
     commands = {
         "create_profile": create_profile,
         "create_oauth_profile": create_oauth_profile,
+        "reauthorize_profile": reauthorize_profile,
         "create_auth_file_profile": create_auth_file_profile,
         "delete_profile": delete_profile,
         "export_profile_backup": export_profile_backup,
@@ -296,6 +298,33 @@ def create_oauth_profile(payload):
     save_config(config)
     logger.info("浏览器授权账号创建成功 名称=%s 目录=%s", name, profile_dir)
     return _build_profile_summary(config, name, read_running_codex_commands())
+
+
+def reauthorize_profile(payload):
+    """在原账号中更新浏览器授权，并刷新额度。"""
+    name = _require_profile_name(payload)
+    profile = db.get_profile(name)
+    if not profile or profile["id"] != payload.get("profileId"):
+        raise ValueError("账号已变更，请重新选择账号")
+
+    auth_json = login_with_browser()
+    config = load_config()
+    current = db.get_profile(name)
+    if not current or current["id"] != profile["id"]:
+        raise ValueError("账号已变更，请重新选择账号")
+
+    profile_dir = Path(config.get("profile_root") or DEFAULT_PROFILE_ROOT) / current["dir_name"]
+    auth_path = get_profile_auth_path(profile_dir)
+    with profile_auth_lock(profile_dir):
+        try:
+            original = json.loads(auth_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise ValueError("无法读取原账号认证信息，无法核对登录身份") from exc
+        if not _is_same_auth_account(original, auth_json):
+            raise ValueError("登录用户或工作区与原账号不一致，请使用原账号重新授权")
+        write_profile_auth_json(auth_path, auth_json)
+
+    return {"name": name, "usage": refresh_profile_usage_cache(name, profile_dir, profile_id=profile["id"])}
 
 
 def create_auth_file_profile(payload):

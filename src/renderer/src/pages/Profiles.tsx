@@ -90,12 +90,16 @@ const profileRowBaseClass =
 const profilePillBaseClass =
   "inline-flex h-[22px] items-center rounded-[6px] px-2 text-[11.5px] font-bold leading-none border";
 
+const reauthorizeButtonClass =
+  "!border-amber-400 !bg-amber-100 !text-amber-900 enabled:hover:!border-amber-500 enabled:hover:!bg-amber-200 disabled:opacity-60";
+
 export function Profiles({ profiles, runningCount, systemAuthMode, runCommand, onUsageUpdated, loading }: ProfilesProps) {
   const { language, t } = useI18n();
   const [createOpen, setCreateOpen] = useState(false);
   const [createMode, setCreateMode] = useState<"oauth" | "current" | "file">("oauth");
   const [authJsonPath, setAuthJsonPath] = useState("");
   const [renameTarget, setRenameTarget] = useState<ProfileSummary | null>(null);
+  const [reauthorizingName, setReauthorizingName] = useState("");
   const [pendingProfileNames, setPendingProfileNames] = useState<Set<string>>(
     () => new Set(),
   );
@@ -196,6 +200,20 @@ export function Profiles({ profiles, runningCount, systemAuthMode, runCommand, o
       cancelText: t("取消"),
       onOk: () => executeProfileToggle(profile, true),
     });
+  };
+
+  const reauthorizeProfile = async (profile: ProfileSummary) => {
+    setReauthorizingName(profile.name);
+    try {
+      await runCommand(
+        "reauthorize_profile",
+        { name: profile.name, profileId: profile.id },
+        t("账号已重新授权"),
+        { blocking: false },
+      );
+    } finally {
+      setReauthorizingName("");
+    }
   };
 
   const refreshAllUsage = async () => {
@@ -466,6 +484,8 @@ export function Profiles({ profiles, runningCount, systemAuthMode, runCommand, o
               visibleProfiles.map((profile) => {
                 const isSelected = selectedProfile?.name === profile.name;
                 const isPending = pendingProfileNames.has(profile.name);
+                const reauthRequired = needsReauth(profile.usage);
+                const showReauthorize = reauthRequired && !profile.running;
                 const launchText = getProfileLaunchText(profile, runningCount, t);
                 return (
                   <article
@@ -488,7 +508,7 @@ export function Profiles({ profiles, runningCount, systemAuthMode, runCommand, o
                       </div>
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] text-slate-500">
                         <span className={profile.running ? "font-semibold text-emerald-600" : ""}>{profile.running ? t("运行中") : t("就绪")}</span>
-                        {needsReauth(profile.usage)
+                        {reauthRequired
                           ? <span className="font-semibold text-amber-600">{t("需要重新授权")}</span>
                           : !profile.authExists ? <span className="font-semibold text-amber-600">{t("认证缺失")}</span> : null}
                         {profile.active ? <span className="font-semibold text-blue-600">{t("当前账号")}</span> : null}
@@ -500,19 +520,23 @@ export function Profiles({ profiles, runningCount, systemAuthMode, runCommand, o
                       <ResetCreditSummary usage={profile.usage} language={language} compact />
                     </div>
                     <Button
-                      className="!min-w-[86px] !rounded-[8px]"
-                      type="primary"
+                      className={`!min-w-[86px] !rounded-[8px] ${showReauthorize ? reauthorizeButtonClass : ""}`}
+                      type={showReauthorize ? "default" : "primary"}
                       danger={profile.running}
-                      icon={profile.running ? <Square size={13} /> : <Play size={13} />}
-                      loading={isPending}
-                      disabled={isPending}
+                      icon={showReauthorize ? <KeyRound size={13} /> : profile.running ? <Square size={13} /> : <Play size={13} />}
+                      loading={isPending || reauthorizingName === profile.name}
+                      disabled={isPending || (showReauthorize && Boolean(reauthorizingName))}
                       onClick={(event) => {
                         event.stopPropagation();
                         setSelectedProfileName(profile.name);
-                        toggleProfileRunning(profile);
+                        if (showReauthorize) {
+                          void reauthorizeProfile(profile);
+                        } else {
+                          toggleProfileRunning(profile);
+                        }
                       }}
                     >
-                      {isPending ? pendingProfileTexts.get(profile.name) ?? t("处理中") : profile.running ? t("关闭") : launchText}
+                      {isPending ? pendingProfileTexts.get(profile.name) ?? t("处理中") : showReauthorize ? t("重新授权") : profile.running ? t("关闭") : launchText}
                     </Button>
                   </article>
                 );
@@ -537,6 +561,8 @@ export function Profiles({ profiles, runningCount, systemAuthMode, runCommand, o
             refreshingAllUsage={refreshingAllUsage}
             resetPending={selectedProfile ? Boolean(resetAttempts[selectedProfile.id]) : false}
             detailLoading={detailLoading}
+            reauthorizingName={reauthorizingName}
+            onReauthorize={reauthorizeProfile}
             onToggleRunning={toggleProfileRunning}
             onRefreshUsage={refreshProfileUsage}
             onResetCredit={confirmResetCredit}
@@ -810,6 +836,8 @@ function ProfileInspector({
   refreshingAllUsage,
   resetPending,
   detailLoading,
+  reauthorizingName,
+  onReauthorize,
   onToggleRunning,
   onRefreshUsage,
   onResetCredit,
@@ -827,6 +855,8 @@ function ProfileInspector({
   refreshingAllUsage: boolean;
   resetPending: boolean;
   detailLoading: boolean;
+  reauthorizingName: string;
+  onReauthorize: (profile: ProfileSummary) => Promise<void>;
   onToggleRunning: (profile: ProfileSummary) => void;
   onRefreshUsage: (profile: ProfileSummary) => Promise<void>;
   onResetCredit: (profile: ProfileSummary, credit: ResetCredit | null) => void;
@@ -860,9 +890,15 @@ function ProfileInspector({
             {isRecommended ? <StatusPill tone="green" text={t("推荐使用")} /> : null}
           </div>
         </div>
-        <Button className="!mt-3 !w-full" type="primary" danger={profile.running} icon={profile.running ? <Square size={13} /> : <Play size={13} />} onClick={() => onToggleRunning(profile)}>
-          {launchText}
-        </Button>
+        {reauthRequired && !profile.running ? (
+          <Button className={`!mt-3 !w-full ${reauthorizeButtonClass}`} icon={<KeyRound size={13} />} loading={reauthorizingName === profile.name} disabled={Boolean(reauthorizingName)} onClick={() => void onReauthorize(profile)}>
+            {t("重新授权")}
+          </Button>
+        ) : (
+          <Button className="!mt-3 !w-full" type="primary" danger={profile.running} icon={profile.running ? <Square size={13} /> : <Play size={13} />} onClick={() => onToggleRunning(profile)}>
+            {launchText}
+          </Button>
+        )}
       </div>
 
       <Tabs
