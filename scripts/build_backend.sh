@@ -8,12 +8,12 @@ cd "$PROJECT_ROOT"
 (cd "$PROJECT_ROOT/python" && uv sync --dev)
 
 mkdir -p resources
-rm -f resources/main.exe
+rm -f resources/main.exe resources/CodexForgeBackend.exe
 
 (cd "$PROJECT_ROOT/python" && uv run python -m PyInstaller \
   --onefile \
   --console \
-  --name main \
+  --name CodexForgeBackend \
   --add-data ../docs/propmt:docs/propmt \
   main.py \
   --noconfirm \
@@ -21,4 +21,4 @@ rm -f resources/main.exe
   --workpath ../build/backend \
   --specpath ../build)
 
-echo "Built backend resources/main.exe"
+echo "Built backend resources/CodexForgeBackend.exe"

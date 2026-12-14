@@ -34,7 +34,7 @@ function getPythonRoot(projectRoot: string): string {
 }
 
 function getBackendCommand(): BackendCommand {
-  const packagedBackend = join(process.resourcesPath, "main.exe");
+  const packagedBackend = join(process.resourcesPath, "CodexForgeBackend.exe");
   if (app.isPackaged && existsSync(packagedBackend)) {
     return { command: packagedBackend, args: [], mode: "packaged" };
   }

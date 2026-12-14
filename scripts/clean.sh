@@ -6,7 +6,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$PROJECT_ROOT"
 
 rm -rf build dist out release __pycache__
-rm -f resources/main.exe
+rm -f resources/main.exe resources/CodexForgeBackend.exe
 rm -f ./*.spec
 find src python -type d \( -name "__pycache__" -o -name "*.egg-info" \) -prune -exec rm -rf {} + 2>/dev/null || true
 

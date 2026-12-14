@@ -324,13 +324,13 @@ yarn clean
 
 > **打包流程说明**：
 >
-> 1. 通过 `python -m PyInstaller` 生成独立的后端可执行文件 `resources/main.exe`。
+> 1. 通过 `python -m PyInstaller` 生成独立的后端可执行文件 `resources/CodexForgeBackend.exe`。
 > 2. 最后构建 Electron（跨平台桌面应用开发框架）桌面外壳，并生成 Windows 标准安装包。
 
 **主要产物路径**：
 
 ```text
-resources/main.exe
+resources/CodexForgeBackend.exe
 release/Codex-Forge-Setup-<version>.exe
 ```
 

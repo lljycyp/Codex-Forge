@@ -32,6 +32,7 @@ for (const name of ["build", "dist", "out", "release", "__pycache__"]) {
 }
 
 rm(path.join(root, "resources", "main.exe"));
+rm(path.join(root, "resources", "CodexForgeBackend.exe"));
 
 for (const entry of fs.readdirSync(root)) {
   if (entry.endsWith(".spec")) {

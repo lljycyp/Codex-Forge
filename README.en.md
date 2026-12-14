@@ -322,13 +322,13 @@ yarn clean
 ```
 
 > **Build flow**:
-> 1. Generate the standalone backend executable `resources/main.exe` with `python -m PyInstaller`.
+> 1. Generate the standalone backend executable `resources/CodexForgeBackend.exe` with `python -m PyInstaller`.
 > 2. Build the Electron desktop shell and generate the Windows installer.
 
 **Main artifacts:**
 
 ```text
-resources/main.exe
+resources/CodexForgeBackend.exe
 release/Codex-Forge-Setup-<version>.exe
 ```
 

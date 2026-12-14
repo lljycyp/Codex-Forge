@@ -33,6 +33,7 @@ function buildBackend() {
   run("uv", ["sync", "--dev"], { cwd: pythonRoot });
   fs.mkdirSync(path.join(root, "resources"), { recursive: true });
   rm(path.join(root, "resources", "main.exe"));
+  rm(path.join(root, "resources", "CodexForgeBackend.exe"));
   run("uv", [
     "run",
     "python",
@@ -41,7 +42,7 @@ function buildBackend() {
     "--onefile",
     "--console",
     "--name",
-    "main",
+    "CodexForgeBackend",
     "--add-data",
     `../docs/propmt${path.delimiter}docs/propmt`,
     "main.py",
@@ -53,7 +54,7 @@ function buildBackend() {
     "--specpath",
     "../build"
   ], { cwd: pythonRoot });
-  console.log("Built backend resources/main.exe");
+  console.log("Built backend resources/CodexForgeBackend.exe");
 }
 
 function buildShell() {
