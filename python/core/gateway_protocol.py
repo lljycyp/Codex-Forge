@@ -192,6 +192,7 @@ class Protocol:
         self.identify, self.local = identify, local
         self.history_write_failed = False
         self.session_accounts: OrderedDict[tuple[str, str, str | None], tuple[str, str]] = OrderedDict()
+        self.pending_sessions = {}
         self.sockets = {}
         self.pending_handshakes = {}
         self.last_ws_rejection = None
@@ -290,6 +291,25 @@ class Protocol:
                 )
         return hdr
 
+    def session_binding(self, session):
+        if not session:
+            return None
+        if pending := self.pending_sessions.get(session):
+            account = next(reversed(pending.values())).account
+            return account.id, account.quota_key
+        if session not in self.session_accounts:
+            binding = self.store.session_account(session)
+            if not binding:
+                return None
+            self.cache_binding(session, binding)
+        return self.session_accounts[session]
+
+    def cache_binding(self, session, binding):
+        self.session_accounts[session] = binding
+        self.session_accounts.move_to_end(session)
+        if len(self.session_accounts) > MAX_SESSION_ACCOUNTS:
+            self.session_accounts.popitem(last=False)
+
     def session_affinity(self, request, wire):
         owner_id = request[OWNER]["id"]
         model = wire.get("model")
@@ -304,8 +324,12 @@ class Protocol:
         parent_session = (owner_id, parent, model) if isinstance(parent, str) and parent else None
 
         def preferred():
-            own_account = self.session_accounts.get(session) if session else None
-            return own_account or (self.session_accounts.get(parent_session) if parent_session else None)
+            if binding := self.session_binding(session):
+                return binding
+            # A new child must not wait for capacity held by its own parent.
+            if parent_binding := self.session_binding(parent_session):
+                return self.scheduler.available_parent(parent_binding, model)
+            return None
 
         return session, preferred
 
@@ -653,6 +677,8 @@ class Protocol:
         model = wire.get("model")
         session, preferred = self.session_affinity(request, wire)
         async with self.scheduler.reserve(owner, request[AUTH], model, preferred=preferred) as reservation:
+            if session is not None:
+                self.pending_sessions.setdefault(session, {})[id(reservation)] = reservation
             started = time.monotonic()
             status = "interrupted"
             error_code = None
@@ -672,10 +698,13 @@ class Protocol:
                     if kind == "response.completed":
                         resp = event["response"]
                         if session is not None:
-                            self.session_accounts[session] = (account.id, account.quota_key)
-                            self.session_accounts.move_to_end(session)
-                            if len(self.session_accounts) > MAX_SESSION_ACCOUNTS:
-                                self.session_accounts.popitem(last=False)
+                            binding = (account.id, account.quota_key)
+                            if self.session_accounts.get(session) != binding:
+                                try:
+                                    self.store.bind_session(session, binding)
+                                except sqlite3.Error as exc:
+                                    logger.warning("会话账号绑定保存失败 错误类型=%s", type(exc).__name__)
+                                self.cache_binding(session, binding)
                         actual = resp.get("output") or [v for _, v in sorted(outputs.items())]
                         if actual and not resp.get("output"):
                             resp["output"] = actual
@@ -716,6 +745,10 @@ class Protocol:
                 )
                 raise
             finally:
+                if session is not None:
+                    del self.pending_sessions[session][id(reservation)]
+                    if not self.pending_sessions[session]:
+                        del self.pending_sessions[session]
                 account = reservation.account
                 if interruption is not None and status == "interrupted":
                     logger.warning(

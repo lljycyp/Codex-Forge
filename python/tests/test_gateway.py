@@ -29,6 +29,20 @@ from core.gateway_store import REQUEST_HISTORY_LIMIT, GatewayStore, digest
 
 
 class GatewayDesktopLaunch(unittest.TestCase):
+    def test_existing_account_policies_migrate_to_normal_priority(self):
+        with tempfile.TemporaryDirectory() as temp:
+            db = sqlite3.connect(Path(temp) / "gateway.sqlite")
+            db.executescript("""
+                CREATE TABLE policies(profile TEXT PRIMARY KEY, enabled INTEGER NOT NULL, cap INTEGER NOT NULL);
+                INSERT INTO policies VALUES('A', 0, 7);
+            """)
+            db.close()
+            store = GatewayStore(temp)
+            try:
+                self.assertEqual(store.policies(), {"A": (False, 7, 2)})
+            finally:
+                store.db.close()
+
     def test_workspace_failure_is_scoped_to_the_launched_process_and_startup(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

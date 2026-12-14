@@ -12,7 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 from aiohttp import ClientSession, ServerDisconnectedError, TCPConnector, web
 from aiohttp.test_utils import TestServer
 from core.gateway import Gateway
-from core.gateway_accounts import Account, configure_api
+from core.gateway_accounts import Account, CapacityError, configure_api
 from core.gateway_continuation import quota_limit
 from core.gateway_protocol import sse_events
 from core.gateway_store import GatewayStore
@@ -270,8 +270,79 @@ class ContinuationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("('E', '账号并发已满')", record)
         self.assertIn("会话首选=None 选中='B'", record)
 
-    async def test_session_falls_back_when_preferred_account_is_full_and_remembers_success(self):
+    async def test_priority_changes_only_affect_new_sessions_across_restart(self):
+        a, b = self.accounts
+        a.weekly_remaining = a.five_hour_remaining = 90
+        b.weekly_remaining = b.five_hour_remaining = 10
+
+        def source(policies):
+            if "B" in policies:
+                b.enabled, b.cap, b.priority = policies["B"]
+            return self.accounts
+
+        self.gateway.account_source = source
         self.script = [message_events(str(i), ["ok"]) for i in range(3)]
+        policy = {"id": "B", "enabled": True, "cap": 1}
+        with self.assertRaises(ValueError):
+            await self.gateway.command("policy", {**policy, "priority": 5})
+        await self.gateway.command("policy", {**policy, "priority": 4})
+        status = self.gateway.status()
+        self.assertEqual([row["id"] for row in status["accounts"]], ["B", "A"])
+        async with self.client.ws_connect(self.url, headers={"thread-id": "original"}) as ws:
+            await self.send_turn(ws, model="m", input="first")
+        await self.gateway.command("policy", {**policy, "priority": 0})
+        await self.gateway.command("policy", {**policy, "cap": 2})
+        await self.gateway.command("service", {"enabled": False})
+        store = GatewayStore(self.temp.name)
+        restarted = Gateway(store, source)
+        self.addAsyncCleanup(restarted.close)
+        self.assertEqual(store.policies()["B"], (True, 2, 0))
+        restarted.port = 0
+        await restarted.start()
+        url = f"https://127.0.0.1:{restarted.listeners[True][1].addresses[0][1]}/v1/responses"
+        for thread in ("original", "new"):
+            async with self.client.ws_connect(url, headers={"thread-id": thread}) as ws:
+                self.assertEqual((await self.send_turn(ws, model="m", input="next"))["type"], "response.completed")
+        self.assertEqual([auth for auth, _, _ in self.calls], ["B", "B", "A"])
+
+    async def test_new_session_scores_quota_but_reopened_session_keeps_account(self):
+        a, b = self.accounts
+        a.weekly_remaining, a.five_hour_remaining = 40, 70
+        b.weekly_remaining, b.five_hour_remaining = 80, 30
+        self.script = [message_events(str(i), ["ok"]) for i in range(3)]
+
+        async def turn(thread):
+            async with self.client.post(
+                self.url, headers={"thread-id": thread}, json={"model": "m", "input": "one"},
+            ) as response:
+                self.assertEqual(response.status, 200)
+
+        await turn("original")
+        a.weekly_remaining = 90
+        self.gateway.proto.session_accounts.clear()
+        await turn("original")
+        await turn("new")
+        self.assertEqual([auth for auth, _, _ in self.calls], ["B", "B", "A"])
+
+    async def test_busy_or_temporarily_limited_binding_never_spills_on_timeout(self):
+        scheduler = self.gateway.scheduler
+        a, b = self.accounts
+        a.priority, b.priority = 4, 0
+        owner = {"id": "test", "cap": None}
+        with patch("core.gateway_accounts.QUEUE_TIMEOUT", 0.05):
+            for status in (None, 429, 503):
+                scheduler.active[a.id] = int(status is None)
+                if status:
+                    scheduler.rejected(a.id, status, 60)
+                async with scheduler.reserve(owner, lambda: owner, "m") as fresh:
+                    self.assertIs(fresh.account, b)
+                with self.assertRaisesRegex(CapacityError, "等待可用账号超时"):
+                    async with scheduler.reserve(owner, lambda: owner, "m", preferred=lambda: (a.id, a.quota_key)):
+                        self.fail("An existing session must not spill to the backup account")
+                self.assertEqual(scheduler.waiting, 0)
+
+    async def test_session_waits_for_capacity_without_blocking_other_threads(self):
+        self.script = [message_events(str(i), ["ok"]) for i in range(4)]
         holder = {"id": "holder", "cap": 1}
         async with self.client.ws_connect(self.url, headers={"session_id": "session"}) as ws:
             first = await self.send_turn(ws, model="m", input="one")
@@ -280,10 +351,22 @@ class ContinuationTest(unittest.IsolatedAsyncioTestCase):
                 holder, lambda: holder, preferred=lambda: (account.id, account.quota_key),
             ) as occupied:
                 self.assertEqual(occupied.account.id, "A")
-                second = await self.send_turn(ws, model="m", input="two", previous_response_id=first["response"]["id"])
+                pending = asyncio.create_task(self.send_turn(
+                    ws, model="m", input="two", previous_response_id=first["response"]["id"],
+                ))
+                async with asyncio.timeout(2):
+                    while not self.gateway.scheduler.waiting and not pending.done():
+                        await asyncio.sleep(0.01)
+                    self.assertFalse(pending.done())
+                    async with self.client.post(
+                        self.url, headers={"thread-id": "other"}, json={"model": "m", "input": "other"},
+                    ) as response:
+                        self.assertEqual(response.status, 200)
+                self.assertFalse(pending.done())
+            second = await pending
             third = await self.send_turn(ws, model="m", input="three", previous_response_id=second["response"]["id"])
         self.assertEqual(third["type"], "response.completed")
-        self.assertEqual([auth for auth, _, _ in self.calls], ["A", "B", "B"])
+        self.assertEqual([auth for auth, _, _ in self.calls], ["A", "B", "A", "A"])
 
     async def test_failed_fallback_keeps_last_successful_account(self):
         self.script = [

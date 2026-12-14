@@ -9,7 +9,12 @@ type AccessKey = {
   id: string; name: string; cap: number | string | null; enabled: number | boolean; expires: number;
   calls: number; active: number; waiting: number; websocketConnections?: number; websocketLimit?: number | null;
 };
-type Account = { id: string; name: string; cap: number; enabled: boolean; active: number; reason: string };
+type Account = {
+  id: string; name: string; cap: number; enabled: boolean; active: number; reason: string;
+  priority: number; weeklyRemaining: number | null; fiveHourRemaining: number | null;
+};
+const priorities = ["备用", "低", "普通", "高", "最高"];
+const remaining = (value: number | null) => value == null ? "—" : `${value}%`;
 type WebSocketRejection = {
   at: number; ownerId: string; ownerName: string; keyConnections: number; totalConnections: number;
   keyLimit?: number;
@@ -228,8 +233,15 @@ export function GatewayPage() {
     </section>
     <section className={panel}>
       <h2 className={heading}>{t("参与调度的账号")}</h2>
-      <Table<Account> rowKey="id" size="small" pagination={false} dataSource={status?.accounts || []} columns={[
+      <p className="m-0 text-sm text-slate-500">{t("新会话优先使用高优先级账号，同级按剩余额度和空闲并发分配。修改优先级不会切换已有会话的账号。")}</p>
+      <Table<Account> rowKey="id" size="small" pagination={false} scroll={{ x: 800 }} dataSource={status?.accounts || []} columns={[
         { title:t("账号"), dataIndex:"name" },
+        { title:t("调度优先级"), width:120, render:(_, row) => <Select aria-label={t("调度优先级")} size="small"
+          style={{width:100}} disabled={busy} value={row.priority ?? 2}
+          options={priorities.map((label, value) => ({label:t(label), value})).reverse()}
+          onChange={priority => void change("policy", {id:row.id,enabled:row.enabled,cap:row.cap,priority})} /> },
+        { title:t("周剩余"), dataIndex:"weeklyRemaining", render:remaining },
+        { title:t("5 小时剩余"), dataIndex:"fiveHourRemaining", render:remaining },
         { title:t("状态"), render:(_, row) => t(row.reason || (row.enabled ? "可用" : "已停用")) },
         { title:t("正在处理"),dataIndex:"active" },
         { title:t("并发上限"),render:(_, row) => <Select aria-label={t("并发上限")} size="small" disabled={busy} value={row.cap}

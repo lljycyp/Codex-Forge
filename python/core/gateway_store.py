@@ -59,6 +59,8 @@ class GatewayStore:
                 hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, cap INTEGER NOT NULL,
                 expires INTEGER NOT NULL, calls INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS policies(profile TEXT PRIMARY KEY, enabled INTEGER NOT NULL, cap INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_accounts(
+                session TEXT PRIMARY KEY, profile TEXT NOT NULL, identity TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS objects(owner TEXT, id TEXT, data BLOB NOT NULL, expires INTEGER NOT NULL,
                 PRIMARY KEY(owner,id));
             CREATE INDEX IF NOT EXISTS objects_expiry ON objects(expires);
@@ -72,6 +74,8 @@ class GatewayStore:
         """)
         self.db.execute("BEGIN IMMEDIATE")
         with self.db:
+            if not any(row["name"] == "priority" for row in self.db.execute("PRAGMA table_info(policies)")):
+                self.db.execute("ALTER TABLE policies ADD COLUMN priority INTEGER NOT NULL DEFAULT 2")
             if not any(row["name"] == "websocketLimit" for row in self.db.execute("PRAGMA table_info(owners)")):
                 self.db.execute(
                     f"ALTER TABLE owners ADD COLUMN websocketLimit INTEGER NOT NULL DEFAULT {DEFAULT_WS_CONNECTION_LIMIT}"
@@ -81,6 +85,17 @@ class GatewayStore:
 
     def purge(self):
         self.db.execute("DELETE FROM objects WHERE expires<=?", (int(time.time()),))
+
+    def session_account(self, session):
+        row = self.db.execute(
+            "SELECT profile, identity FROM session_accounts WHERE session=?", (digest(json.dumps(session)),)
+        ).fetchone()
+        return tuple(row) if row else None
+
+    def bind_session(self, session, binding):
+        self.db.execute(
+            "INSERT OR REPLACE INTO session_accounts VALUES(?,?,?)", (digest(json.dumps(session)), *binding)
+        )
 
     def option(self, name, default=None):
         row = self.db.execute("SELECT value FROM options WHERE k=?", (name,)).fetchone()
@@ -225,7 +240,8 @@ class GatewayStore:
 
     def policies(self):
         return {
-            r["profile"]: (bool(r["enabled"]), r["cap"]) for r in self.db.execute("SELECT * FROM policies")
+            r["profile"]: (bool(r["enabled"]), r["cap"], r["priority"])
+            for r in self.db.execute("SELECT * FROM policies")
         }
 
     def put(self, owner, rid, data):

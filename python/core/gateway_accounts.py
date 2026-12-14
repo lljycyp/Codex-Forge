@@ -23,6 +23,7 @@ API_BASE = "https://api.openai.com/v1"
 PAUSE_WEEKLY_AT = 1
 SERIAL_WEEKLY_AT = 2
 LAUNCH_QUOTA_MAX_AGE = 300
+QUEUE_TIMEOUT = 25
 
 logger = get_logger(__name__)
 
@@ -48,6 +49,7 @@ class Account:
     five_hour_checked_at: float = 0
     weekly_reset_at: float = 0
     five_hour_reset_at: float = 0
+    priority: int = 2
 
     @property
     def quota_key(self) -> str:
@@ -212,8 +214,8 @@ def read_accounts(policies):
     accounts, identities = [], set()
     readings = {}
     for pid, name, directory, usage, last_weekly_usage, last_five_hour_usage in rows:
-        enabled, cap = policies.get(pid, (True, 2))
-        account = Account(pid, name, cap, enabled)
+        enabled, cap, priority = policies.get(pid, (True, 2, 2))
+        account = Account(pid, name, cap, enabled, priority=priority)
         accounts.append(account)
         folder = root / directory
         try:
@@ -331,7 +333,7 @@ class Scheduler:
 
     def cooldown_until(self, account):
         quota = self.quota_cooldowns.get((account.id, account.identity), {})
-        return max(self.cooldown.get(account.id, 0), max(quota.values(), default=0))
+        return max(self.cooldown.get(account.id, (0, 0))[0], max(quota.values(), default=0))
 
     def launch_quota_block(self, account, now):
         if account.reason and not account.quota_reset:
@@ -439,6 +441,31 @@ class Scheduler:
             if self.accepting:
                 self.refresh_usage(account)
 
+    def available_parent(self, binding, model):
+        for a in self.accounts():
+            if (a.id, a.quota_key) == binding and self.eligible(a) and self._supports(a, model) and self._has_capacity(a):
+                return binding
+        return None
+
+    def _rank(self, available):
+        priority = max(a.priority for a in available)
+        group = [a for a in available if a.priority == priority]
+
+        def average(values):
+            known = [v for v in values if v is not None]
+            return sum(known) / len(known) if known else 0
+
+        weekly = average(a.weekly_remaining for a in group)
+        hourly = average(a.five_hour_remaining for a in group)
+
+        def rank(a):
+            week = a.weekly_remaining if a.weekly_remaining is not None else weekly
+            hours = a.five_hour_remaining if a.five_hour_remaining is not None else hourly
+            score = 0.5 * week + 0.3 * hours + 20 * (1 - self.active[a.id] / a.cap)
+            return -round(score, 8), self.last[a.id]
+
+        return sorted(group, key=rank)
+
     def switch_account(self, reservation, model, attempted):
         current = reservation.account
         workspace = current.headers.get("ChatGPT-Account-Id")
@@ -450,7 +477,7 @@ class Scheduler:
         ]
         if not available:
             return False
-        selected = min(available, key=lambda a: (self.active[a.id] / a.cap, self.last[a.id]))
+        selected = self._rank(available)[0]
         self._claim_account(selected)
         self._release_account(current)
         reservation.account = selected
@@ -464,7 +491,9 @@ class Scheduler:
 
     def rejected(self, aid, status, delay):
         if status in (401, 403, 429) or status >= 500:
-            self.cooldown[aid] = max(self.cooldown.get(aid, 0), time.monotonic() + max(1, delay))
+            until = time.monotonic() + max(1, delay)
+            if until >= self.cooldown.get(aid, (0, 0))[0]:
+                self.cooldown[aid] = (until, status)
             self.changed.set()
 
     def _log_dispatch(self, owner_id, model, candidates, excluded, selected=None, preferred=None, failure=""):
@@ -475,9 +504,37 @@ class Scheduler:
             selected.name if selected else None, failure,
         )
 
+    # Skip busy bindings without blocking unrelated threads from the same owner.
+    def _next_ready(self, online, ticket, current):
+        for oid in self.order:
+            for head, authorize, requested, skipped, preference in self.waiters[oid]:
+                owner_now = current if head is ticket else authorize()
+                if not owner_now:
+                    continue
+                cap = owner_now["cap"]
+                if cap is not None and self.owner_active[oid] >= Decimal(cap):
+                    break
+                binding = preference() if preference else None
+                if binding:
+                    until, status = self.cooldown.get(binding[0], (0, 0))
+                    if status not in (401, 403) and until > time.monotonic():
+                        continue
+                    bound = next((a for a in online if (a.id, a.quota_key) == binding), None)
+                    if bound and self._supports(bound, requested):
+                        if self._has_capacity(bound):
+                            return head, bound
+                        continue
+                if any(
+                    self._has_capacity(a) and self._supports(a, requested)
+                    and (skipped is None or (a.id != skipped.id and a.quota_key != skipped.quota_key))
+                    for a in online
+                ):
+                    return head, None
+        return None, None
+
     @asynccontextmanager
     async def reserve(
-        self, owner, authenticate, model=None, *, preferred=None, prefer_launch_quota=False,
+        self, owner, authenticate, model=None, *, preferred=None, prefer_launch_quota=None,
         excluded_account: Account | None = None,
     ) -> AsyncIterator[Reservation]:
         ticket = object()
@@ -487,10 +544,10 @@ class Scheduler:
         queue = self.waiters[owner_id]
         if not queue:
             self.order.append(owner_id)
-        entry = (ticket, authenticate, model, excluded_account)
+        entry = (ticket, authenticate, model, excluded_account, preferred)
         queue.append(entry)
         reservation = None
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + QUEUE_TIMEOUT
         try:
             while True:
                 if not self.accepting or not (current := authenticate()):
@@ -535,31 +592,26 @@ class Scheduler:
                     self._log_dispatch(owner_id, model, [], excluded, failure=failure)
                     raise CapacityError(failure)
 
-                def ready(oid, available_accounts=online):
-                    head, authorize, requested, skipped = self.waiters[oid][0]
-                    owner_now = current if head is ticket else authorize()
-                    if not owner_now:
-                        return False
-                    cap = owner_now["cap"]
-                    return (cap is None or self.owner_active[oid] < Decimal(cap)) and any(
-                        self._has_capacity(a) and self._supports(a, requested)
-                        and (skipped is None or (a.id != skipped.id and a.quota_key != skipped.quota_key))
-                        for a in available_accounts
-                    )
-
-                next_owner = next((oid for oid in self.order if ready(oid)), None)
-                if available and next_owner == owner_id and queue[0][0] is ticket:
-                    preference = preferred() if preferred is not None else None
-                    now = time.time()
-                    ranked = sorted(available, key=lambda a: (
-                        (a.id, a.quota_key) != preference,
-                        prefer_launch_quota and not a.has_confirmed_launch_quota(now),
-                        self.active[a.id] / a.cap, self.last[a.id],
-                    ))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._log_dispatch(owner_id, model, available, excluded, failure="等待可用账号超时")
+                    raise CapacityError("等待可用账号超时")
+                next_ticket, bound = self._next_ready(online, ticket, current)
+                if available and next_ticket is ticket:
+                    if bound:
+                        ranked = [bound]
+                    elif prefer_launch_quota is None:
+                        ranked = self._rank(available)
+                    else:
+                        now = time.time()
+                        ranked = sorted(available, key=lambda a: (
+                            prefer_launch_quota and not a.has_confirmed_launch_quota(now),
+                            self.active[a.id] / a.cap, self.last[a.id],
+                        ))
                     selected = ranked[0]
-                    preferred_name = next((a.name for a in accounts if (a.id, a.quota_key) == preference), None)
+                    preferred_name = bound.name if bound else None
                     self._log_dispatch(owner_id, model, ranked, excluded, selected, preferred_name)
-                    queue.popleft()
+                    queue.remove(entry)
                     self.order.remove(owner_id)
                     if queue:
                         self.order.append(owner_id)
@@ -570,12 +622,9 @@ class Scheduler:
                     self._claim_account(selected)
                     self.changed.set()
                     break
-                if time.monotonic() >= deadline:
-                    self._log_dispatch(owner_id, model, available, excluded, failure="等待可用账号超时")
-                    raise CapacityError("等待可用账号超时")
                 self.changed.clear()
                 try:
-                    await asyncio.wait_for(self.changed.wait(), 1)
+                    await asyncio.wait_for(self.changed.wait(), min(1, remaining))
                 except TimeoutError:
                     pass
             yield reservation

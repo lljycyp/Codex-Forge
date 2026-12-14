@@ -228,6 +228,9 @@ class Gateway:
                     "id": a.id,
                     "name": a.name,
                     "cap": a.cap,
+                    "priority": a.priority,
+                    "weeklyRemaining": a.weekly_remaining,
+                    "fiveHourRemaining": a.five_hour_remaining,
                     "enabled": a.enabled,
                     "active": active[a.id],
                     "reason": (a.reason if a.token_expired else "")
@@ -235,7 +238,7 @@ class Gateway:
                     or self.scheduler.weekly_reason(a) or a.reason
                     or ("冷却中" if self.scheduler.cooldown_until(a) > time.monotonic() else ""),
                 }
-                for a in self.accounts()
+                for a in sorted(self.accounts(), key=lambda a: -a.priority)
             ],
         }
 
@@ -333,10 +336,15 @@ class Gateway:
             return result
         elif cmd == "policy":
             pid, cap = str(p["id"]), int(p["cap"])
-            if not 1 <= cap <= 32 or not any(a.id == pid for a in self.accounts()):
+            account = next((a for a in self.accounts() if a.id == pid), None)
+            if not 1 <= cap <= 32 or account is None:
                 raise ValueError("无效的账号或并发上限")
+            priority = p.get("priority", account.priority)
+            if type(priority) is not int or not 0 <= priority <= 4:
+                raise ValueError("无效的调度优先级")
             self.store.db.execute(
-                "INSERT OR REPLACE INTO policies VALUES(?,?,?)", (pid, bool(p["enabled"]), cap)
+                "INSERT OR REPLACE INTO policies(profile,enabled,cap,priority) VALUES(?,?,?,?)",
+                (pid, bool(p["enabled"]), cap, priority),
             )
             self.refreshed = -100
             self.scheduler.changed.set()
