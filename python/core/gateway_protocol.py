@@ -187,9 +187,10 @@ async def sse_events(response):
 
 
 class Protocol:
-    def __init__(self, store, scheduler, client, identify, local):
+    def __init__(self, store, scheduler, client, identify, local, refresh_login):
         self.store, self.scheduler, self.client = store, scheduler, client
         self.identify, self.local = identify, local
+        self.refresh_login = refresh_login
         self.history_write_failed = False
         self.session_accounts: OrderedDict[tuple[str, str, str | None], tuple[str, str]] = OrderedDict()
         self.pending_sessions = {}
@@ -777,17 +778,27 @@ class Protocol:
                     self.history_write_failed = True
                     logger.warning("网关请求历史写入失败 错误类型=%s", type(exc).__name__)
 
-    async def upstream(self, account, headers, wire, websocket, started_at, connection=None):
+    async def upstream(self, account, headers, wire, websocket, started_at, connection=None) -> AsyncGenerator[dict, None]:
         url = account.base + "/responses"
         if websocket:
-            target = (account.id, account.identity, url, account.deployment, wire.get("model"), headers)
+            target = (account.id, account.identity, url, account.deployment, wire.get("model"))
             # Only fall back before a response.create frame has been sent.
             try:
-                upstream = await connection.reuse(target) if connection is not None else None
+                upstream = await connection.reuse((*target, headers)) if connection is not None else None
                 if upstream is None:
-                    upstream = await self.client.ws_connect(url, headers=headers, max_msg_size=MAX_RESOURCE)
+                    try:
+                        upstream = await self.client.ws_connect(url, headers=headers, max_msg_size=MAX_RESOURCE)
+                    except aiohttp.WSServerHandshakeError as exc:
+                        if exc.status != 401 or account.base != CHATGPT_BASE or account.profile_dir is None:
+                            raise
+                        renewed = await self.refresh_login(account)
+                        if renewed is None:
+                            raise
+                        headers = {**headers, **renewed.headers}
+                        upstream = await self.client.ws_connect(url, headers=headers, max_msg_size=MAX_RESOURCE)
+                        logger.info("网关上游 WS 握手使用刷新后的令牌重试成功 账号=%r", account.name)
                     if connection is not None:
-                        connection.socket, connection.target = upstream, target
+                        connection.socket, connection.target = upstream, (*target, headers)
             except aiohttp.WSServerHandshakeError as exc:
                 if exc.status not in (400, 404, 405, 426, 501):
                     if exc.status == 403:

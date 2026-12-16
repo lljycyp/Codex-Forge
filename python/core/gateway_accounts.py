@@ -12,10 +12,11 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
+from core.app_server_service import profile_account_app_server
 from core.auth_service import auth_kind, chatgpt_account_scope, extract_auth, is_newer_auth, jwt_expiration
 from core.constants import DB_PATH, DEFAULT_PROFILE_ROOT
 from core.logger import get_logger
-from core.profile_service import get_active_auth_path, profile_auth_lock, sync_auth_file
+from core.profile_service import get_active_auth_path, get_active_config_path, profile_auth_lock, sync_auth_file
 from core.usage_service import refresh_profile_usage
 
 CHATGPT_BASE = "https://chatgpt.com/backend-api/codex"
@@ -186,6 +187,27 @@ def refresh_weekly_quota(account):
             return
         sync_auth_file(get_active_auth_path(), auth_path)
         refresh_profile_usage(account.name, folder, profile_id=account.id)
+
+
+def refresh_account_login(account):
+    folder = account.profile_dir
+    if folder is None:
+        return
+    auth_path = folder / "auth.json"
+    with profile_auth_lock(folder):
+        if chatgpt_identity(extract_auth(_auth(auth_path))) != account.identity:
+            return
+        sync_auth_file(folder / "CodexHome/auth.json", auth_path)
+        sync_auth_file(get_active_auth_path(), auth_path)
+        values = extract_auth(_auth(auth_path))
+        token = values["accessToken"]
+        if (
+            "Bearer " + token != account.headers.get("Authorization")
+            and (jwt_expiration(token) or 0) > time.time() + 10
+        ):
+            return
+        with profile_account_app_server(folder, auth_path, get_active_config_path(), refresh_token=True):
+            pass
 
 
 def read_accounts(policies):

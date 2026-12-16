@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -547,6 +548,62 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((event["type"], event["code"]), ("error", "invalid_request_error"))
                     self.assertEqual(self.store.request_history({})["records"][0]["result"], "502 invalid_request_error")
                     self.assertEqual([record.getMessage() for record in logs.records], ["网关 502 " + diagnostic])
+
+    async def test_websocket_401_refreshes_one_account_and_retries_once(self):
+        handshakes = []
+        frames = []
+        both_rejected = threading.Event()
+
+        async def upstream(request):
+            token = request.headers["Authorization"]
+            handshakes.append(token)
+            if token == "Bearer upstream-A":
+                if handshakes.count(token) == 2:
+                    both_rejected.set()
+                return web.Response(status=401)
+            if reject_renewed:
+                return web.Response(status=401)
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            frames.append(await ws.receive_json())
+            await ws.send_json({"type": "response.completed", "response": {
+                "id": "response_" + str(len(frames)), "output": [],
+            }})
+            return ws
+
+        async def generate(n):
+            async with self.client.ws_connect(self.base + "/responses", headers=self.headers(n)) as ws:
+                await ws.send_json({"type": "response.create", "input": "hello"})
+                return (await ws.receive_json(timeout=5))["type"]
+
+        app = web.Application()
+        app.router.add_get("/responses", upstream)
+        async with TestServer(app) as origin:
+            base = str(origin.make_url("")).rstrip("/")
+            original = replace(self.accounts[0], base=base, cap=2, profile_dir=Path(self.temp.name))
+            self.accounts[1].enabled = False
+
+            def refresh(account):
+                self.assertIs(account, original)
+                self.assertTrue(both_rejected.wait(3))
+                self.accounts[0] = replace(account, headers={"Authorization": "Bearer renewed"})
+
+            for reject_renewed in (False, True):
+                with (
+                    self.subTest(reject_renewed=reject_renewed),
+                    patch("core.gateway_protocol.CHATGPT_BASE", base),
+                    patch("core.gateway.refresh_account_login", side_effect=refresh) as refresh_login,
+                ):
+                    self.accounts[0] = original
+                    self.gateway.refreshed = -100.0
+                    handshakes.clear()
+                    frames.clear()
+                    both_rejected.clear()
+                    event = "error" if reject_renewed else "response.completed"
+                    self.assertEqual(await asyncio.gather(generate(0), generate(1)), [event, event])
+                    refresh_login.assert_called_once_with(original)
+                    self.assertEqual(handshakes, ["Bearer upstream-A"] * 2 + ["Bearer renewed"] * 2)
+                    self.assertEqual(len(frames), 0 if reject_renewed else 2)
 
     async def test_switch_configures_live_gateway_before_desktop_launch(self):
         await self.gateway.unlisten(True)

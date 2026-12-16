@@ -19,7 +19,7 @@ from core.auth_service import auth_tokens, jwt_expiration
 
 from core import gateway_protocol
 from core.constants import CONFIG_DIR
-from core.gateway_accounts import Scheduler, read_accounts, refresh_weekly_quota
+from core.gateway_accounts import Scheduler, read_accounts, refresh_account_login, refresh_weekly_quota
 from core.gateway_client_bundle import export_client_bundle
 from core.gateway_launch import WORKSPACE_STARTUP_SECONDS, prepare_launch, workspace_startup_failure
 from core.gateway_store import DEFAULT_WS_CONNECTION_LIMIT, GatewayStore, digest
@@ -51,13 +51,16 @@ class Gateway:
         self.snapshot = []
         self.refreshed = -100.0
         self.weekly_refreshes = set()
+        self.login_refreshes = {}
         self.scheduler = Scheduler(self.accounts, store, self.start_weekly_refresh)
         self.client = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=180),
             trust_env=True,
             cookie_jar=aiohttp.DummyCookieJar(),
         )
-        self.proto = gateway_protocol.Protocol(store, self.scheduler, self.client, store.identify, self.identify_local)
+        self.proto = gateway_protocol.Protocol(
+            store, self.scheduler, self.client, store.identify, self.identify_local, self.refresh_login,
+        )
         self.listeners = {}
         self.drain = set()
         self.error = ""
@@ -121,6 +124,30 @@ class Gateway:
         finally:
             self.refreshed = -100.0
             self.scheduler.changed.set()
+
+    async def refresh_login(self, rejected):
+        task = self.login_refreshes.get(rejected.id)
+        if task is None:
+            task = asyncio.create_task(self._refresh_login(rejected))
+            self.login_refreshes[rejected.id] = task
+        await asyncio.shield(task)
+        return next((
+            account for account in self.accounts()
+            if account.id == rejected.id and account.identity == rejected.identity
+            and account.base == rejected.base and account.enabled and not account.reason
+            and account.headers.get("Authorization")
+            and account.headers["Authorization"] != rejected.headers.get("Authorization")
+        ), None)
+
+    async def _refresh_login(self, account):
+        try:
+            await asyncio.to_thread(refresh_account_login, account)
+        except Exception as exc:
+            logger.warning("网关账号令牌刷新失败 账号=%r 错误类型=%s", account.name, type(exc).__name__)
+        finally:
+            self.refreshed = -100.0
+            self.scheduler.changed.set()
+            self.login_refreshes.pop(account.id)
 
     async def listen(self, local, address, port):
         if local in self.listeners:
@@ -399,6 +426,8 @@ class Gateway:
             await asyncio.gather(*self.drain, return_exceptions=True)
         if self.weekly_refreshes:
             await asyncio.gather(*self.weekly_refreshes)
+        if self.login_refreshes:
+            await asyncio.gather(*self.login_refreshes.values())
         await self.client.close()
         self.store.db.close()
 

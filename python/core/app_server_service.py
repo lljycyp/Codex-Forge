@@ -35,14 +35,14 @@ class AppServerRequestError(RuntimeError):
 
 
 @contextmanager
-def profile_account_app_server(profile_dir, auth_path, config_path):
+def profile_account_app_server(profile_dir, auth_path, config_path, *, refresh_token=False):
     """用指定账号的独立环境连接 App Server，并同步续期的认证。"""
     auth_path = Path(auth_path)
     with profile_auth_lock(profile_dir):
         with temporary_app_server_home(auth_path, config_path) as codex_home:
             try:
                 with AppServerClient(codex_home, find_codex_cli_path(profile_dir)) as client:
-                    account_result = client.request("account/read", {"refreshToken": False})
+                    account_result = client.request("account/read", {"refreshToken": refresh_token})
                     account = account_result.get("account") if isinstance(account_result, dict) else None
                     if account is None:
                         raise ValueError("未读取到有效登录账号，请重新授权后再刷新额度")
