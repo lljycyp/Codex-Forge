@@ -10,11 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from core.app_server_service import AppServerClient, AppServerRequestError, find_codex_cli_path
-from core.auth_service import auth_kind
+from core.auth_service import extract_auth, jwt_expiration
 from core.codex_source import resolve_codex_execution_path
 from core.file_lock import _exclusive_file_lock
+from core.gateway_accounts import Account, chatgpt_identity
 from core.path_utils import is_reparse_point
-from core.profile_service import get_active_codex_dir
+from core.profile_service import get_active_codex_dir, sync_codex_home_to_profile
 
 OVERRIDE = "CODEX_APP_SERVER_OPENAI_BASE_URL"
 BALANCED_FLAG = "--codex-forge-balanced"
@@ -69,6 +70,16 @@ def supports_gateway(executable):
         return data.find(OVERRIDE.encode()) >= 0
 
 
+def _valid_chatgpt_identity(auth):
+    try:
+        values = extract_auth(auth)
+    except ValueError:
+        return None
+    if (jwt_expiration(values["accessToken"]) or 0) <= datetime.now(UTC).timestamp():
+        return None
+    return chatgpt_identity(values)
+
+
 @dataclass
 class DesktopLaunch:
     command: list
@@ -76,7 +87,11 @@ class DesktopLaunch:
     env: dict = field(repr=False)
     profile_name: str
     skin_port: int | None
-    native_auth: bool
+    account: Account | None = field(repr=False)
+
+    @property
+    def native_auth(self):
+        return self.account is not None
 
     def start(self):
         from bridge import commands
@@ -86,10 +101,30 @@ class DesktopLaunch:
         with _exclusive_file_lock(lock, timeout_seconds=10):
             if commands._running_codex_count():
                 raise ValueError("当前 Codex 正在运行，请先退出再切换启动模式")
-            if self.native_auth:
-                if auth_kind(commands._read_system_auth()) != "chatgpt":
-                    raise ValueError("当前 ChatGPT 登录已变更，请重新启动负载均衡")
-                commands._sync_shared_workspace(config, get_active_codex_dir(), commands.get_active_auth_path())
+            if (account := self.account) is not None:
+                profile_dir = commands._get_profile_dir(config, account.name)
+                if profile_dir != account.profile_dir:
+                    raise ValueError("待启动账号资料已变更，请重新启动负载均衡")
+                current_login_matches = _valid_chatgpt_identity(commands._read_system_auth()) == account.identity
+                if not current_login_matches:
+                    commands._sync_active_auth_to_profile(config, config.get("active_profile"))
+                with commands.profile_auth_lock(profile_dir):
+                    if current_login_matches:
+                        auth_path = commands.get_active_auth_path()
+                    else:
+                        sync_codex_home_to_profile(profile_dir)
+                        auth_path = commands.get_profile_auth_path(profile_dir)
+                        try:
+                            auth = json.loads(auth_path.read_text(encoding="utf-8-sig"))
+                        except (OSError, ValueError):
+                            auth = None
+                        if _valid_chatgpt_identity(auth) != account.identity:
+                            raise ValueError("待启动账号授权已变更或过期，请刷新账号后重试")
+                    commands._sync_shared_workspace(config, get_active_codex_dir(), auth_path)
+                    if auth_path != commands.get_active_auth_path():
+                        commands.apply_profile(profile_dir, share_system_config=True)
+                    if config.get("active_profile") != account.name:
+                        commands.save_config({**config, "active_profile": account.name})
             process = subprocess.Popen(
                 self.command,
                 cwd=self.cwd,
@@ -101,6 +136,8 @@ class DesktopLaunch:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         result: dict[str, object] = {"pid": process.pid}
+        if self.account is not None:
+            result["accountName"] = self.account.name
         if self.skin_port is not None:
             result["skinSession"] = {
                 "profileName": self.profile_name, "port": self.skin_port, "processId": process.pid
@@ -149,11 +186,11 @@ def _share_session_dirs(source, target):
         CreateJunction(str(original), str(link))
 
 
-def prepare_launch(url, certificate, key):
+def prepare_launch(url, certificate, key, *, account: Account | None = None, prepare_only=False):
     from bridge import commands
 
     config = commands.load_config()
-    name = config.get("active_profile", "")
+    name = account.name if account is not None else config.get("active_profile", "")
     if commands._running_codex_count(strict=True):
         raise ValueError("当前 Codex 正在运行。请在方便时自行退出，再从首页启动负载均衡。")
     path = Path(commands._resolve_codex_app_source_path(config))
@@ -202,19 +239,19 @@ def prepare_launch(url, certificate, key):
     gateway_home = certificate.parent.resolve() / BALANCED_HOME
     sqlite_home = Path(settings_toml.get("sqlite_home") or env.get("CODEX_SQLITE_HOME") or home)
     sqlite_home = (home / sqlite_home).resolve()
-    native_auth = (
-        home == get_active_codex_dir().resolve()
-        and settings_toml.get("cli_auth_credentials_store", "file") == "file"
-        and settings_toml.get("forced_login_method") != "api"
-        and auth_kind(commands._read_system_auth()) == "chatgpt"
-    )
+    if account is not None and (
+        home != get_active_codex_dir().resolve()
+        or settings_toml.get("cli_auth_credentials_store", "file") != "file"
+        or settings_toml.get("forced_login_method") == "api"
+    ):
+        raise ValueError("当前环境无法切换 ChatGPT 登录，请检查 Codex 数据目录和认证设置")
     env.update(CODEX_SQLITE_HOME=str(sqlite_home), CODEX_CA_CERTIFICATE=str(certificate))
     env[OVERRIDE] = url
-    if native_auth:
+    env["NO_PROXY"] = ",".join(filter(None, (env.get("NO_PROXY"), "127.0.0.1")))
+    if account is not None:
         env["CODEX_HOME"] = str(home)
-        env["NO_PROXY"] = ",".join(filter(None, (env.get("NO_PROXY"), "127.0.0.1")))
         extra.append(BALANCED_CHATGPT_FLAG)
-    else:
+    elif not prepare_only:
         if is_reparse_point(gateway_home) or home == gateway_home or gateway_home in home.parents:
             raise ValueError("负载均衡认证目录与系统会话目录冲突，请检查 CODEX_HOME")
         cli_path = path.parent / "resources" / "codex.exe"
@@ -242,5 +279,5 @@ def prepare_launch(url, certificate, key):
         env,
         name or commands.SYSTEM_PROFILE_NAME,
         port,
-        native_auth,
+        account,
     )

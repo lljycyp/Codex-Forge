@@ -149,7 +149,7 @@ def _auth(path):
         return {}
 
 
-def _chatgpt_identity(values):
+def chatgpt_identity(values):
     if scope := chatgpt_account_scope(values):
         return scope
     user = hashlib.sha256(values["accessToken"].encode()).hexdigest()
@@ -182,7 +182,7 @@ def refresh_weekly_quota(account):
     if folder is None or not (auth_path := folder / "auth.json").is_file():
         return
     with profile_auth_lock(folder):
-        if _chatgpt_identity(extract_auth(_auth(auth_path))) != account.identity:
+        if chatgpt_identity(extract_auth(_auth(auth_path))) != account.identity:
             return
         sync_auth_file(get_active_auth_path(), auth_path)
         refresh_profile_usage(account.name, folder, profile_id=account.id)
@@ -234,7 +234,7 @@ def read_accounts(policies):
                 values = extract_auth(auth)
                 token = values["accessToken"]
                 identity = (values["accountId"], values["claims"].get("sub") or values["email"])
-                account.identity = _chatgpt_identity(values)
+                account.identity = chatgpt_identity(values)
                 account.profile_dir = folder
                 cached = json.loads(usage or "{}")
                 for field, fallback in (("oneWeek", last_weekly_usage), ("fiveHours", last_five_hour_usage)):
@@ -447,7 +447,7 @@ class Scheduler:
                 return binding
         return None
 
-    def _rank(self, available):
+    def rank(self, available):
         priority = max(a.priority for a in available)
         group = [a for a in available if a.priority == priority]
 
@@ -477,7 +477,7 @@ class Scheduler:
         ]
         if not available:
             return False
-        selected = self._rank(available)[0]
+        selected = self.rank(available)[0]
         self._claim_account(selected)
         self._release_account(current)
         reservation.account = selected
@@ -601,7 +601,7 @@ class Scheduler:
                     if bound:
                         ranked = [bound]
                     elif prefer_launch_quota is None:
-                        ranked = self._rank(available)
+                        ranked = self.rank(available)
                     else:
                         now = time.time()
                         ranked = sorted(available, key=lambda a: (

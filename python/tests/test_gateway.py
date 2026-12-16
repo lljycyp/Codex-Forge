@@ -20,8 +20,9 @@ from zipfile import ZipFile
 
 from aiohttp import ClientSession, TCPConnector, WSServerHandshakeError, web
 from aiohttp.test_utils import TestServer
+from core.auth_service import extract_auth
 from core.gateway import Gateway
-from core.gateway_accounts import Account
+from core.gateway_accounts import Account, chatgpt_identity
 from core.gateway_launch import (
     BALANCED_CHATGPT_FLAG, BALANCED_FLAG, OVERRIDE, prepare_launch, workspace_startup_failure,
 )
@@ -129,13 +130,23 @@ class GatewayDesktopLaunch(unittest.TestCase):
                     plan.start()["skinSession"], {"profileName": "work", "port": 19335, "processId": 789}
                 )
 
-    def test_chatgpt_launch_syncs_the_native_workspace_before_spawning(self):
+    def test_chatgpt_launch_switches_to_selected_account_before_spawning(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             home = root / "system"
             home.mkdir()
             auth = home / "auth.json"
-            auth.write_text('{"tokens":{"access_token":"test"}}', encoding="utf-8")
+            claims = {"exp": int(time.time()) + 3600, "sub": "system-user"}
+            token = "fixture." + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=") + ".fixture"
+            system_login = {"tokens": {"access_token": token, "id_token": token, "account_id": "old-workspace"}}
+            auth.write_text(json.dumps(system_login), encoding="utf-8")
+            selected_login = {"tokens": {"access_token": token, "id_token": token, "account_id": "new-workspace"}}
+            profile_dir = root / "available"
+            profile_dir.mkdir()
+            profile_auth = profile_dir / "auth.json"
+            profile_auth.write_text(json.dumps(selected_login), encoding="utf-8")
+            selected = Account("B", "available", 2, True, profile_dir=profile_dir,
+                               identity=chatgpt_identity(extract_auth(selected_login)))
             config_path = home / "config.toml"
             config_path.write_text('model = "test-model"\n', encoding="utf-8")
             (root / "resources").mkdir()
@@ -144,6 +155,7 @@ class GatewayDesktopLaunch(unittest.TestCase):
             order = []
 
             def start_process(*args, **kwargs):
+                self.assertEqual(json.loads(auth.read_text(encoding="utf-8")), selected_login)
                 order.append("spawn")
                 return SimpleNamespace(pid=789)
 
@@ -154,13 +166,19 @@ class GatewayDesktopLaunch(unittest.TestCase):
                 patch("bridge.commands._resolve_codex_app_source_path", return_value=root / "Codex.exe"),
                 patch("bridge.commands._get_shared_app_root", return_value=root / "locks"),
                 patch("bridge.commands.get_active_auth_path", return_value=auth),
+                patch("bridge.commands.db.load_profile_launch_settings", return_value={}),
+                patch("bridge.commands._get_profile_dir", return_value=profile_dir),
+                patch("bridge.commands.save_config") as save,
                 patch("bridge.commands._sync_shared_workspace", side_effect=lambda *args: order.append("sync")) as sync,
+                patch("core.profile_service.get_active_codex_dir", return_value=home),
                 patch("core.gateway_launch.get_active_codex_dir", return_value=home),
                 patch("core.gateway_launch.resolve_codex_execution_path", return_value=root / "Codex.exe"),
                 patch("core.gateway_launch.subprocess.Popen", side_effect=start_process),
                 patch("core.gateway_launch._login_gateway") as login,
             ):
-                plan = prepare_launch("https://127.0.0.1:19380/v1", root / "ca.pem", "fg-test")
+                url = "https://127.0.0.1:19380/v1"
+                prepare_launch(url, root / "ca.pem", "fg-test", prepare_only=True)
+                plan = prepare_launch(url, root / "ca.pem", "fg-test", account=selected)
                 self.assertTrue(plan.native_auth)
                 self.assertEqual(plan.env["CODEX_HOME"], str(home))
                 self.assertEqual(plan.env["CODEX_SQLITE_HOME"], str(home))
@@ -169,12 +187,20 @@ class GatewayDesktopLaunch(unittest.TestCase):
                 self.assertFalse(any(arg.startswith("--remote-debugging-") for arg in plan.command))
                 login.assert_not_called()
                 sync.assert_not_called()
-                self.assertEqual(plan.start(), {"pid": 789})
+                self.assertEqual(json.loads(auth.read_text(encoding="utf-8")), system_login)
+                self.assertEqual(plan.start(), {"pid": 789, "accountName": "available"})
                 self.assertEqual(order, ["sync", "spawn"])
-                sync.assert_called_once_with(config, home, auth)
+                sync.assert_called_once_with(config, home, profile_auth)
+                save.assert_called_once_with({**config, "active_profile": "available"})
                 self.assertFalse((root / "codex-home").exists())
-                self.assertEqual(auth.read_text(encoding="utf-8"), '{"tokens":{"access_token":"test"}}')
                 self.assertEqual(config_path.read_text(encoding="utf-8"), 'model = "test-model"\n')
+
+                auth.write_text(json.dumps(system_login), encoding="utf-8")
+                profile_auth.write_text(json.dumps(system_login), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "待启动账号授权已变更或过期"):
+                    plan.start()
+                self.assertEqual(order, ["sync", "spawn"])
+                self.assertEqual(json.loads(auth.read_text(encoding="utf-8")), system_login)
 
 
 class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
@@ -390,11 +416,11 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
             account.five_hour_reset_at = time.time() + 3600
 
         with patch("core.gateway.refresh_weekly_quota", side_effect=refresh) as check:
-            self.assertFalse(await self.gateway.check_launch_quota())
+            self.assertIs(await self.gateway.select_launch_account(), recovered)
         check.assert_called_once_with(recovered)
         self.assertFalse(self.gateway.scheduler.eligible(exhausted))
 
-    async def test_launch_blocks_confirmed_exhaustion_but_allows_unknown_fallback(self):
+    async def test_launch_blocks_exhausted_or_unconfirmed_chatgpt_accounts(self):
         now = time.time()
         for account in self.accounts:
             account.profile_dir = Path(self.temp.name) / account.id
@@ -410,11 +436,30 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
             unknown = self.accounts[0]
             unknown.five_hour_remaining = None
             unknown.five_hour_checked_at = 0
-            prepare.return_value.native_auth = False
-            prepare.return_value.start.return_value = {"pid": 123}
             with patch("core.gateway.refresh_weekly_quota", side_effect=TimeoutError):
-                self.assertEqual(await self.gateway.command("launch", {}), {"pid": 123, "quotaUnconfirmed": True})
-            prepare.return_value.start.assert_called_once()
+                with self.assertRaisesRegex(ValueError, "暂时无法确认账号额度"):
+                    await self.gateway.command("launch", {})
+            prepare.assert_not_called()
+
+    async def test_launch_selects_confirmed_account_over_exhausted_higher_priority(self):
+        exhausted, available = self.accounts
+        for account, remaining in ((exhausted, 0), (available, 50)):
+            account.profile_dir = Path(self.temp.name) / account.id
+            account.identity = account.id
+            account.weekly_remaining = 40
+            account.five_hour_remaining = remaining
+            account.weekly_checked_at = account.five_hour_checked_at = time.time()
+        exhausted.priority = 4
+        with patch("core.gateway.prepare_launch") as prepare:
+            prepare.return_value.native_auth = True
+            await self.gateway.command("launch", {})
+            self.assertIs(prepare.call_args.kwargs["account"], available)
+
+        headers = {"Authorization": "Bearer " + self.gateway.local_key()}
+        async with self.client.post(self.base + "/responses", headers=headers, json={"model": "m"}) as reply:
+            self.assertEqual(reply.status, 200)
+            await reply.read()
+        self.assertEqual(self.seen[0][0], "Bearer upstream-B")
 
     async def test_models_403_reports_selected_account_and_sanitized_rejection(self):
         async def models(request):
@@ -513,7 +558,7 @@ class GatewayIntegration(unittest.IsolatedAsyncioTestCase):
             prepare.return_value.start.assert_not_called()
         key = self.gateway.local_key()
         self.assertEqual(config, {"base": "https://127.0.0.1:0/v1", "ca": str(ca)})
-        prepare.assert_called_once_with(config["base"], ca, key)
+        prepare.assert_called_once_with(config["base"], ca, key, account=None, prepare_only=True)
         self.assertTrue(ca.is_file())
         _, runner = self.gateway.listeners[True]
         url = f"https://127.0.0.1:{runner.addresses[0][1]}/v1/responses"

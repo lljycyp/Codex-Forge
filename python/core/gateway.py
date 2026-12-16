@@ -242,15 +242,16 @@ class Gateway:
             ],
         }
 
-    async def check_launch_quota(self):
+    async def select_launch_account(self):
         def confirmed(accounts, now):
-            return any(self.scheduler.eligible(a) and a.has_confirmed_launch_quota(now) for a in accounts)
+            return [a for a in accounts if a.profile_dir is not None
+                    and self.scheduler.eligible(a) and a.has_confirmed_launch_quota(now)]
 
         self.refreshed = -100.0
         accounts = [a for a in self.accounts() if a.enabled]
         now = time.time()
-        if confirmed(accounts, now):
-            return False
+        if available := confirmed(accounts, now):
+            return self.scheduler.rank(available)[0]
 
         candidates = [
             a for a in accounts if a.profile_dir is not None and not a.reason
@@ -264,15 +265,15 @@ class Gateway:
             )
             accounts = [a for a in self.accounts() if a.enabled]
             now = time.time()
-            if confirmed(accounts, now):
-                return False
+            if available := confirmed(accounts, now):
+                return self.scheduler.rank(available)[0]
 
         unknown = any(
             a.profile_dir is not None and not a.reason and not a.has_recent_quota(now)
             and a.launch_quota_block(now) is None for a in accounts
         )
-        if any(self.scheduler.eligible(a) for a in accounts):
-            return unknown
+        if any(a.profile_dir is None and self.scheduler.eligible(a) for a in accounts):
+            return None
 
         blocks = [self.scheduler.launch_quota_block(a, now) for a in accounts]
         if blocks and all(reset is not None for reset in blocks):
@@ -349,7 +350,8 @@ class Gateway:
             self.refreshed = -100
             self.scheduler.changed.set()
         elif cmd in ("prepare_launch", "launch"):
-            quota_unconfirmed = await self.check_launch_quota() if cmd == "launch" else False
+            launch = cmd == "launch"
+            account = await self.select_launch_account() if launch else None
             base, ca = f"https://127.0.0.1:{self.port}/v1", ensure_public_ca(self.store)
             key = self.local_key()
             self.local_key_hash = digest(key)
@@ -358,6 +360,8 @@ class Gateway:
                 base,
                 ca,
                 key,
+                account=account,
+                prepare_only=not launch,
             )
             was_running = True in self.listeners
             await self.start()
@@ -365,14 +369,12 @@ class Gateway:
             try:
                 self.store.set_option("localChatgpt", plan.native_auth)
                 self.local_chatgpt = plan.native_auth
-                if cmd == "launch":
+                if launch:
                     started_at = time.time()
                     result = await asyncio.to_thread(plan.start)
                     self.workspace_failure = None
                     pid = result.get("pid")
                     self.desktop_startup = (pid, started_at) if plan.native_auth and isinstance(pid, int) else None
-                    if quota_unconfirmed:
-                        result["quotaUnconfirmed"] = True
                     return result
                 return {"base": base, "ca": str(ca)}
             except Exception:
