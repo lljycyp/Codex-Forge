@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button, Form, Input, InputNumber, message, Modal, Radio, Space, Switch } from "antd";
-import { Bell, ClipboardCopy, FolderOpen, Github, HardDrive, Info, Power, RefreshCw } from "lucide-react";
-import { invokeLauncher } from "../api/launcher";
+import { Bell, FolderOpen, Github, HardDrive, Info, Power, RefreshCw } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { AppState, RunCommand } from "../types";
 
@@ -37,7 +36,6 @@ export function SettingsPage({ appState, runCommand }: SettingsPageProps) {
   const [autoStartLoading, setAutoStartLoading] = useState(false);
   const [checkUpdateLoading, setCheckUpdateLoading] = useState(false);
   const [codexSourceLoading, setCodexSourceLoading] = useState(false);
-  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
   const [quotaAlertsEnabled, setQuotaAlertsEnabled] = useState(() => localStorage.getItem("quotaAlertsEnabled") !== "false");
   const [quotaAlertThreshold, setQuotaAlertThreshold] = useState(() => Number(localStorage.getItem("quotaAlertThreshold") || "20"));
 
@@ -156,19 +154,6 @@ export function SettingsPage({ appState, runCommand }: SettingsPageProps) {
     setQuotaAlertThreshold(normalized);
     localStorage.setItem("quotaAlertsEnabled", String(enabled));
     localStorage.setItem("quotaAlertThreshold", String(normalized));
-  };
-
-  const copyDiagnostics = async () => {
-    setDiagnosticsLoading(true);
-    try {
-      const diagnostics = await invokeLauncher("get_diagnostics");
-      await navigator.clipboard.writeText(JSON.stringify(redactDiagnostics(diagnostics), null, 2));
-      message.success(t("诊断报告已复制"));
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : t("复制诊断报告失败"));
-    } finally {
-      setDiagnosticsLoading(false);
-    }
   };
 
   return (
@@ -325,13 +310,6 @@ export function SettingsPage({ appState, runCommand }: SettingsPageProps) {
                 {t("检查更新")}
               </Button>
               <Button
-                icon={<ClipboardCopy size={16} />}
-                loading={diagnosticsLoading}
-                onClick={copyDiagnostics}
-              >
-                {t("复制诊断报告")}
-              </Button>
-              <Button
                 aria-label={t("打开 GitHub 项目")}
                 icon={<Github size={16} />}
                 onClick={() => {
@@ -351,29 +329,4 @@ export function SettingsPage({ appState, runCommand }: SettingsPageProps) {
       </Form>
     </div>
   );
-}
-
-function redactDiagnostics(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(redactDiagnostics);
-  }
-  if (!value || typeof value !== "object") {
-    return redactPath(value);
-  }
-  return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => {
-      const lowered = key.toLowerCase();
-      if (lowered.includes("token") || lowered.includes("auth") || lowered.includes("key")) {
-        return [key, typeof entry === "boolean" ? entry : redactPath(entry)];
-      }
-      return [key, redactDiagnostics(entry)];
-    }),
-  );
-}
-
-function redactPath(value: unknown) {
-  if (typeof value !== "string") {
-    return value;
-  }
-  return value.replace(/C:\\Users\\[^\\/]+/gi, "C:\\Users\\<user>");
 }
