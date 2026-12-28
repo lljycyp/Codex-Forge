@@ -214,6 +214,7 @@ const en: Record<string, string> = {
   "专业版": "Pro",
   "团队版": "Team",
   "企业版": "Enterprise",
+  "企业版 Pro": "Enterprise Pro",
   "商业版": "Business",
   "账号切换模式": "Account switch mode",
   "切换开关时会安全重启正在运行的 Codex。": "Changing this setting restarts the running Codex client.",

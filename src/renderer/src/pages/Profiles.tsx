@@ -1333,6 +1333,7 @@ function formatPlanType(planType: string | null | undefined, t: (text: string) =
   if (normalized === "pro") return t("专业版");
   if (normalized === "team") return t("团队版");
   if (normalized === "enterprise") return t("企业版");
+  if (normalized === "self_serve_business_prolite") return t("企业版 Pro");
   if (normalized === "business") return t("商业版");
   return t("套餐未识别");
 }
